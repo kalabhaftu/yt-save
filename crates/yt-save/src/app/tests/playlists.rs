@@ -51,6 +51,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         "Example playlist",
         &entries,
         presets,
+        "{creator} - {title} [{id}]",
         "C:\\Media\\Current",
         123,
     );
@@ -68,6 +69,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
     assert_eq!(record.audio_quality, crate::model::AudioQuality::K192);
     assert_eq!(record.video_quality, crate::model::VideoQuality::P720);
     assert_eq!(record.download_speed_limit_bytes_per_second, 2_000_000);
+    assert_eq!(record.filename_template, "{creator} - {title} [{id}]");
     assert_eq!(record.download_directory, "C:\\Media\\Current");
     assert_eq!(record.playlist_group_title.as_deref(), Some("Example playlist"));
     assert!(record.playlist_group_id.is_some());

@@ -28,12 +28,14 @@ mod cookie_login;
 mod tray;
 use library::{
     LibraryCacheEntry, LibraryCacheSignature, library_cache_signature_for,
-    library_row_views_from_cache, request_library_scan, scan_library_entries,
+    library_row_views_from_cache, request_library_scan,
 };
+#[cfg(test)]
+use library::scan_library_entries;
 use tray::{ShutdownState, cancel_staged_update_helper};
 
 use crate::{
-    AppTray, ClipboardPopup, DownloadRowData, LibraryRowData, MainWindow, PlaylistEntryRowData,
+    AppTray, ClipboardPopup, DownloadRowData, MainWindow, PlaylistEntryRowData,
     PlaylistSubscriptionEntryRowData, PlaylistSubscriptionRowData,
     app_update::{AppRelease, AppUpdateChannel, CheckOutcome, InstallerKind},
     clipboard_monitor::{ClipboardCandidate, ClipboardMonitor, WorkArea},
@@ -48,6 +50,7 @@ use crate::{
         DownloadMode, DownloadPresets, DownloadRecord, MediaFormatOption, MediaMetadata,
         NamedDownloadPreset, PlaylistEntry, PlaylistMediaEntry, SubtitleFormat, download_speed_limit_label,
         format_bytes, format_duration, format_is_available, is_safe_format_id,
+        normalize_filename_template,
         normalize_subtitle_languages, normalized_host_key, schedule_repeat_interval_from_label,
         is_supported_schedule_repeat_interval, schedule_repeat_interval_label,
         subtitle_languages_available,
@@ -62,6 +65,8 @@ use crate::{
         TrayPreferences,
     },
 };
+#[cfg(test)]
+use crate::LibraryRowData;
 
 #[cfg(windows)]
 use crate::CookieLoginWindow;
@@ -439,6 +444,7 @@ fn playlist_subscription_auto_queue_items(
     playlist_title: &str,
     entries: &[PlaylistSubscriptionEntryInput],
     presets: DownloadPresets,
+    filename_template: &str,
     download_directory: &str,
     created_at: i64,
 ) -> Vec<PlaylistSubscriptionQueueItem> {
@@ -462,6 +468,7 @@ fn playlist_subscription_auto_queue_items(
             record.video_quality = presets.video_quality;
             record.download_speed_limit_bytes_per_second =
                 presets.download_speed_limit_bytes_per_second;
+            record.filename_template = filename_template.to_owned();
             record.download_directory = download_directory.to_owned();
             PlaylistSubscriptionQueueItem { media_key: entry.media_key.clone(), record }
         })
@@ -816,11 +823,13 @@ async fn perform_playlist_subscription_check(
             })
             .await
             .context("join playlist subscription destination creation")??;
+            let filename_template = store.load_filename_template().await?;
             playlist_subscription_auto_queue_items(
                 &metadata.source,
                 &metadata.title,
                 &entries,
                 presets,
+                &filename_template,
                 &directory.to_string_lossy(),
                 check_time,
             )
@@ -1059,8 +1068,10 @@ pub fn run() -> Result<()> {
     runtime
         .block_on(store.backfill_legacy_download_directories(download_directory_text.clone()))?;
     let download_presets = runtime.block_on(store.load_download_presets())?;
+    let filename_template = runtime.block_on(store.load_filename_template())?;
     let organize_media_folders = runtime.block_on(store.load_organize_media_folders())?;
     let current_download_presets = Arc::new(Mutex::new(download_presets));
+    let current_filename_template = Arc::new(Mutex::new(filename_template.clone()));
     let saved_download_presets = runtime
         .block_on(store.load_saved_download_presets())
         .unwrap_or_else(|error| {
@@ -1102,6 +1113,7 @@ pub fn run() -> Result<()> {
     window.set_cookie_support_status(cookie_support_status.into());
     window.set_app_version(env!("YT_SAVE_PRODUCT_VERSION").into());
     window.set_download_directory(download_directory_text.into());
+    window.set_filename_template(filename_template.into());
     window.set_organize_media_folders(organize_media_folders);
     window.set_audio_only(download_presets.mode == DownloadMode::AudioOnly);
     window.set_video_only(download_presets.mode == DownloadMode::VideoOnly);
@@ -3163,6 +3175,7 @@ pub fn run() -> Result<()> {
     let queue_subscription_events = events_tx.clone();
     let queue_subscription_handle = handle.clone();
     let queue_subscription_wake = queue_wake.clone();
+    let queue_subscription_filename_template = current_filename_template.clone();
     let queue_subscription_dispatch_gate = update_dispatch_gate.clone();
     let queue_subscription_shutdown = shutdown_started.clone();
     window.on_playlist_subscription_queue_selected_requested(move || {
@@ -3187,6 +3200,19 @@ pub fn run() -> Result<()> {
         if selected_entries.is_empty() {
             return;
         }
+        let Some(window) = queue_subscription_window.upgrade() else {
+            return;
+        };
+        let filename_template = match queue_subscription_filename_template.lock() {
+            Ok(template) => template.clone(),
+            Err(_) => {
+                error!("current filename template is unavailable");
+                let _ = queue_subscription_events.send(UiEvent::Status(
+                    "The filename template is unavailable; restart Yt Save and try again.".to_owned(),
+                ));
+                return;
+            }
+        };
         let (
             audio_only,
             video_only,
@@ -3202,27 +3228,22 @@ pub fn run() -> Result<()> {
             scheduled,
             local_time,
             schedule_repeat_label,
-        ) = queue_subscription_window
-            .upgrade()
-            .map(|window| {
-                (
-                    window.get_audio_only(),
-                    window.get_video_only(),
-                    window.get_subtitle_only(),
-                    window.get_metadata_only(),
-                    window.get_thumbnail_only(),
-                    window.get_audio_format().to_string(),
-                    window.get_audio_quality().to_string(),
-                    window.get_video_quality().to_string(),
-                    window.get_download_speed_limit().to_string(),
-                    window.get_download_directory().to_string(),
-                    window.get_organize_media_folders(),
-                    window.get_schedule_download(),
-                    window.get_schedule_local_time().to_string(),
-                    window.get_schedule_repeat().to_string(),
-                )
-            })
-            .unwrap_or_default();
+        ) = (
+            window.get_audio_only(),
+            window.get_video_only(),
+            window.get_subtitle_only(),
+            window.get_metadata_only(),
+            window.get_thumbnail_only(),
+            window.get_audio_format().to_string(),
+            window.get_audio_quality().to_string(),
+            window.get_video_quality().to_string(),
+            window.get_download_speed_limit().to_string(),
+            window.get_download_directory().to_string(),
+            window.get_organize_media_folders(),
+            window.get_schedule_download(),
+            window.get_schedule_local_time().to_string(),
+            window.get_schedule_repeat().to_string(),
+        );
         if subtitle_only {
             let _ = queue_subscription_events.send(UiEvent::Status(
                 "Subtitle-only playlist batches are not available yet. Choose Video + audio, Video only, or Audio only."
@@ -3315,6 +3336,7 @@ pub fn run() -> Result<()> {
                     record.video_quality = presets.video_quality;
                     record.download_speed_limit_bytes_per_second =
                         presets.download_speed_limit_bytes_per_second;
+                    record.filename_template = filename_template.clone();
                     record.scheduled_at = scheduled_at;
                     record.schedule_repeat_interval_seconds = schedule_repeat_interval_seconds;
                     if scheduled_at.is_some() {
@@ -3392,6 +3414,7 @@ pub fn run() -> Result<()> {
         },
     ));
 
+    let enqueue_filename_template = current_filename_template.clone();
     window.on_enqueue_requested(move |submitted_url| {
         if enqueue_shutdown_started.load(Ordering::Acquire) {
             let _ =
@@ -3426,39 +3449,39 @@ pub fn run() -> Result<()> {
             selected_video_quality,
             (selected_speed_limit, selected_directory, organize_media_folders),
             (schedule_enabled, schedule_local_time, schedule_repeat_label),
-        ) = enqueue_window
-            .upgrade()
-            .map(|window| {
+        ) = {
+            let Some(window) = enqueue_window.upgrade() else {
+                return;
+            };
+            (
+                window.get_audio_only(),
+                window.get_video_only(),
+                window.get_subtitle_only(),
+                window.get_metadata_only(),
+                window.get_thumbnail_only(),
+                window.get_subtitle_languages().to_string(),
+                window.get_subtitle_format().to_string(),
+                window.get_include_auto_subtitles(),
+                window.get_audio_format().to_string(),
                 (
-                    window.get_audio_only(),
-                    window.get_video_only(),
-                    window.get_subtitle_only(),
-                    window.get_metadata_only(),
-                    window.get_thumbnail_only(),
-                    window.get_subtitle_languages().to_string(),
-                    window.get_subtitle_format().to_string(),
-                    window.get_include_auto_subtitles(),
-                    window.get_audio_format().to_string(),
-                    (
-                        window.get_selected_format().to_string(),
-                        window.get_format_choice_mode().to_string(),
-                        window.get_format_choice_source_url().to_string(),
-                    ),
-                    window.get_audio_quality().to_string(),
-                    window.get_video_quality().to_string(),
-                    (
-                        window.get_download_speed_limit().to_string(),
-                        window.get_download_directory().to_string(),
-                        window.get_organize_media_folders(),
-                    ),
-                    (
-                        window.get_schedule_download(),
-                        window.get_schedule_local_time().to_string(),
-                        window.get_schedule_repeat().to_string(),
-                    ),
-                )
-            })
-            .unwrap_or_default();
+                    window.get_selected_format().to_string(),
+                    window.get_format_choice_mode().to_string(),
+                    window.get_format_choice_source_url().to_string(),
+                ),
+                window.get_audio_quality().to_string(),
+                window.get_video_quality().to_string(),
+                (
+                    window.get_download_speed_limit().to_string(),
+                    window.get_download_directory().to_string(),
+                    window.get_organize_media_folders(),
+                ),
+                (
+                    window.get_schedule_download(),
+                    window.get_schedule_local_time().to_string(),
+                    window.get_schedule_repeat().to_string(),
+                ),
+            )
+        };
         let scheduled_at = if schedule_enabled {
             match parse_local_schedule(&schedule_local_time, now()) {
                 Ok(timestamp) => Some(timestamp),
@@ -3487,6 +3510,16 @@ pub fn run() -> Result<()> {
         };
         let inspection_url = url.clone();
         let mut record = DownloadRecord::queued(Uuid::new_v4().to_string(), url, now());
+        record.filename_template = match enqueue_filename_template.lock() {
+            Ok(template) => template.clone(),
+            Err(_) => {
+                error!("current filename template is unavailable");
+                let _ = queue_events.send(UiEvent::Status(
+                    "The filename template is unavailable; restart Yt Save and try again.".to_owned(),
+                ));
+                return;
+            }
+        };
         let mut download_presets = DownloadPresets::from_ui_values(
             audio_only,
             video_only,
@@ -3667,6 +3700,7 @@ pub fn run() -> Result<()> {
     let batch_wake = queue_wake.clone();
     let batch_handle = handle.clone();
     let batch_window = window.as_weak();
+    let batch_filename_template = current_filename_template.clone();
     let batch_in_progress = Arc::new(AtomicBool::new(false));
     let batch_in_progress_handler = batch_in_progress.clone();
     window.on_enqueue_batch_requested(move |submitted_urls| {
@@ -3772,6 +3806,16 @@ pub fn run() -> Result<()> {
         }
         let subtitle_format =
             SubtitleFormat::from_database_value(&selected_subtitle_format).unwrap_or_default();
+        let filename_template = match batch_filename_template.lock() {
+            Ok(template) => template.clone(),
+            Err(_) => {
+                error!("current filename template is unavailable");
+                let _ = batch_events.send(UiEvent::Status(
+                    "The filename template is unavailable; restart Yt Save and try again.".to_owned(),
+                ));
+                return;
+            }
+        };
         let Some(batch_guard) =
             BatchEnqueueGuard::start(&batch_in_progress_handler, batch_window.clone())
         else {
@@ -3816,6 +3860,7 @@ pub fn run() -> Result<()> {
                 schedule_repeat_interval_seconds,
                 organize_media_folders,
                 download_directory: destination.to_string_lossy().into_owned(),
+                filename_template,
             };
             let mut issues = parsed.issues;
             let mut records = Vec::with_capacity(parsed.urls.len());
@@ -4076,6 +4121,7 @@ pub fn run() -> Result<()> {
     let selected_queue_window = window.as_weak();
     let selected_shutdown_started = shutdown_started.clone();
     let selected_dispatch_gate = update_dispatch_gate.clone();
+    let selected_filename_template_state = current_filename_template.clone();
     window.on_enqueue_selected_playlist_entries_requested(move || {
         if selected_shutdown_started.load(Ordering::Acquire) {
             let _ = selected_queue_events
@@ -4129,26 +4175,26 @@ pub fn run() -> Result<()> {
             schedule_enabled,
             schedule_local_time,
             schedule_repeat_label,
-        ) = selected_queue_window
-            .upgrade()
-            .map(|window| {
-                (
-                    window.get_audio_only(),
-                    window.get_video_only(),
-                    window.get_metadata_only(),
-                    window.get_thumbnail_only(),
-                    window.get_audio_format().to_string(),
-                    window.get_audio_quality().to_string(),
-                    window.get_video_quality().to_string(),
-                    window.get_download_speed_limit().to_string(),
-                    window.get_download_directory().to_string(),
-                    window.get_organize_media_folders(),
-                    window.get_schedule_download(),
-                    window.get_schedule_local_time().to_string(),
-                    window.get_schedule_repeat().to_string(),
-                )
-            })
-            .unwrap_or_default();
+        ) = {
+            let Some(window) = selected_queue_window.upgrade() else {
+                return;
+            };
+            (
+                window.get_audio_only(),
+                window.get_video_only(),
+                window.get_metadata_only(),
+                window.get_thumbnail_only(),
+                window.get_audio_format().to_string(),
+                window.get_audio_quality().to_string(),
+                window.get_video_quality().to_string(),
+                window.get_download_speed_limit().to_string(),
+                window.get_download_directory().to_string(),
+                window.get_organize_media_folders(),
+                window.get_schedule_download(),
+                window.get_schedule_local_time().to_string(),
+                window.get_schedule_repeat().to_string(),
+            )
+        };
         let scheduled_at = if schedule_enabled {
             match parse_local_schedule(&schedule_local_time, now()) {
                 Ok(timestamp) => Some(timestamp),
@@ -4175,6 +4221,16 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        let filename_template = match selected_filename_template_state.lock() {
+            Ok(template) => template.clone(),
+            Err(_) => {
+                error!("current filename template is unavailable");
+                let _ = selected_queue_events.send(UiEvent::Status(
+                    "The filename template is unavailable; restart Yt Save and try again.".to_owned(),
+                ));
+                return;
+            }
+        };
         let _ = selected_queue_events.send(UiEvent::Status(format!(
             "Adding {} selected playlist entries to the queue…",
             selected_entries.len()
@@ -4231,6 +4287,7 @@ pub fn run() -> Result<()> {
                 record.video_quality = download_presets.video_quality;
                 record.download_speed_limit_bytes_per_second =
                     download_presets.download_speed_limit_bytes_per_second;
+                record.filename_template = filename_template.clone();
                 record.scheduled_at = scheduled_at;
                 record.schedule_repeat_interval_seconds = schedule_repeat_interval_seconds;
                 if scheduled_at.is_some() {
@@ -4634,6 +4691,61 @@ pub fn run() -> Result<()> {
         },
     );
 
+    let filename_template_store = store.clone();
+    let filename_template_state = current_filename_template.clone();
+    let filename_template_events = events_tx.clone();
+    let filename_template_handle = handle.clone();
+    let filename_template_window = window.as_weak();
+    let filename_template_generation = Arc::new(AtomicU64::new(0));
+    let filename_template_write_lock = Arc::new(AsyncMutex::new(()));
+    window.on_filename_template_save_requested(move |value| {
+        let template = match normalize_filename_template(value.as_str()) {
+            Ok(template) => template,
+            Err(message) => {
+                let _ = filename_template_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        match filename_template_state.lock() {
+            Ok(mut current) => *current = template.clone(),
+            Err(_) => {
+                error!("current filename template is unavailable");
+                let _ = filename_template_events.send(UiEvent::Status(
+                    "The filename template is unavailable; restart Yt Save and try again.".to_owned(),
+                ));
+                return;
+            }
+        }
+        let generation_state = filename_template_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let write_lock = filename_template_write_lock.clone();
+        let store = filename_template_store.clone();
+        let events = filename_template_events.clone();
+        let weak_window = filename_template_window.clone();
+        filename_template_handle.spawn(async move {
+            let _write_guard = write_lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_filename_template(template.clone(), now()).await {
+                error!(%error, "save filename template");
+                let _ = events.send(UiEvent::Status(format!(
+                    "The filename pattern is active for this session but could not be saved: {error}"
+                )));
+                return;
+            }
+            let _ = events.send(UiEvent::Status(
+                "Filename pattern saved for new queue items. Existing jobs keep their saved pattern."
+                    .to_owned(),
+            ));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade() {
+                    window.set_filename_template(template.into());
+                }
+            });
+        });
+    });
+
     let organization_store = store.clone();
     let organization_events = events_tx.clone();
     let organization_handle = handle.clone();
@@ -4701,10 +4813,17 @@ pub fn run() -> Result<()> {
                         if let Ok(mut current) = state.lock() {
                             *current = saved.clone();
                         }
-                        let model = saved_download_preset_model(&saved);
+                        let preset_names =
+                            saved.iter().map(|preset| preset.name.clone()).collect::<Vec<_>>();
                         let selected_name_for_ui = selected_name.clone();
                         let _ = slint::invoke_from_event_loop(move || {
                             if let Some(window) = weak_window.upgrade() {
+                                let model = ModelRc::new(VecModel::from(
+                                    preset_names
+                                        .into_iter()
+                                        .map(SharedString::from)
+                                        .collect::<Vec<_>>(),
+                                ));
                                 window.set_saved_download_preset_names(model);
                                 window.set_saved_download_preset_selection(selected_name_for_ui.into());
                                 window.set_saved_download_preset_name_input(SharedString::default());
@@ -4845,9 +4964,16 @@ pub fn run() -> Result<()> {
                     if let Ok(mut current) = state.lock() {
                         *current = saved.clone();
                     }
-                    let model = saved_download_preset_model(&saved);
+                    let preset_names =
+                        saved.iter().map(|preset| preset.name.clone()).collect::<Vec<_>>();
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak_window.upgrade() {
+                            let model = ModelRc::new(VecModel::from(
+                                preset_names
+                                    .into_iter()
+                                    .map(SharedString::from)
+                                    .collect::<Vec<_>>(),
+                            ));
                             window.set_saved_download_preset_names(model);
                             window.set_saved_download_preset_selection(SharedString::default());
                         }
@@ -6262,6 +6388,7 @@ async fn run_download_job(
                     .with_selected_format_id(active.selected_format_id.clone())
                     .with_concurrent_fragments(concurrent_fragments)
                     .with_download_speed_limit(active.download_speed_limit_bytes_per_second)
+                    .with_filename_template(active.filename_template.clone())
                     .with_subtitle_options(
                         active.subtitle_languages.clone(),
                         active.subtitle_format,
@@ -6633,6 +6760,7 @@ struct BatchDownloadSettings {
     schedule_repeat_interval_seconds: Option<i64>,
     organize_media_folders: bool,
     download_directory: String,
+    filename_template: String,
 }
 
 fn queued_batch_record(
@@ -6649,6 +6777,7 @@ fn queued_batch_record(
     record.audio_format = settings.presets.audio_format;
     record.audio_quality = settings.presets.audio_quality;
     record.video_quality = settings.presets.video_quality;
+    record.filename_template = settings.filename_template.clone();
     record.download_speed_limit_bytes_per_second =
         settings.presets.download_speed_limit_bytes_per_second;
     record.subtitle_languages = settings.subtitle_languages.clone();
@@ -7079,6 +7208,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.selected_format_id = completed.selected_format_id.clone();
     next.download_speed_limit_bytes_per_second =
         completed.download_speed_limit_bytes_per_second;
+    next.filename_template = completed.filename_template.clone();
     next.download_directory = completed.download_directory.clone();
     next.title = completed.title.clone();
     next.source = completed.source.clone();

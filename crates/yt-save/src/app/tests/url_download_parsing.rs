@@ -109,7 +109,10 @@ fn queued_batch_records_snapshot_download_settings_and_schedule() {
         subtitle_format: SubtitleFormat::Srt,
         include_auto_subtitles: true,
         scheduled_at: Some(2_000_000_000),
+        schedule_repeat_interval_seconds: None,
+        organize_media_folders: true,
         download_directory: "C:\\Users\\Example\\Downloads".to_owned(),
+        filename_template: "{creator} - {title} [{id}]".to_owned(),
     };
 
     let record = queued_batch_record(
@@ -127,11 +130,16 @@ fn queued_batch_records_snapshot_download_settings_and_schedule() {
     assert_eq!(record.audio_format, settings.presets.audio_format);
     assert_eq!(record.audio_quality, settings.presets.audio_quality);
     assert_eq!(record.video_quality, settings.presets.video_quality);
+    assert_eq!(record.filename_template, settings.filename_template);
     assert_eq!(record.download_speed_limit_bytes_per_second, 2_000_000);
     assert_eq!(record.subtitle_languages, settings.subtitle_languages);
     assert_eq!(record.subtitle_format, settings.subtitle_format);
     assert!(record.include_auto_subtitles);
     assert_eq!(record.scheduled_at, settings.scheduled_at);
+    assert_eq!(record.schedule_repeat_interval_seconds, None);
     assert_eq!(record.status, "Waiting for schedule");
-    assert_eq!(record.download_directory, settings.download_directory);
+    assert_eq!(
+        PathBuf::from(&record.download_directory),
+        PathBuf::from(&settings.download_directory).join("Music")
+    );
 }

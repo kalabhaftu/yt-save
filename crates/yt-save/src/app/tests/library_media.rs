@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::AudioFormat;
 
 #[test]
 fn media_library_filters_real_files_and_surfaces_missing_paths() {

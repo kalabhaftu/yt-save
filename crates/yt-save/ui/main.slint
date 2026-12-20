@@ -120,6 +120,7 @@ export component MainWindow inherits Window {
     in-out property <string> audio-quality: "best";
     in-out property <string> video-quality: "Best";
     in-out property <string> download-directory: "";
+    in-out property <string> filename-template: "{title} [{id}]";
     in-out property <string> status-message: "Paste a media URL to get started.";
     in-out property <string> queue-summary: "No pending work";
     in property <bool> can-pause-all: false;
@@ -224,6 +225,7 @@ export component MainWindow inherits Window {
     callback open-download-folder();
     callback open-application-logs();
     callback media-organization-changed(bool);
+    callback filename-template-save-requested(string);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -1036,7 +1038,7 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        height: 500px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
+                        height: 562px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
                         background: #151925;
                         border-width: 1px;
                         border-color: #2a3043;
@@ -1345,6 +1347,43 @@ export component MainWindow inherits Window {
                                 }
                                 Text { text: root.organize-media-folders ? "Audio → Music · Video → Videos" : "All downloads use the selected folder"; color: #727b92; font-size: 10px; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
+                            }
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                Text { text: "Filename"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                Rectangle {
+                                    border-radius: 7px;
+                                    background: #0e111a;
+                                    border-width: 1px;
+                                    border-color: #343a4e;
+                                    horizontal-stretch: 1;
+                                    height: 32px;
+                                    TextInput {
+                                        text <=> root.filename-template;
+                                        x: 8px;
+                                        width: parent.width - 16px;
+                                        height: parent.height;
+                                        accessible-placeholder-text: "{title} [{id}]";
+                                        color: #ecedf4;
+                                        font-size: 11px;
+                                        selection-background-color: #5751a3;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                ActionButton {
+                                    label: "Save pattern";
+                                    button-height: 30px;
+                                    button-min-width: 96px;
+                                    clicked => { root.filename-template-save-requested(root.filename-template); }
+                                }
+                            }
+                            Text {
+                                text: "Variables: {title}, {creator}, {channel}, {playlist}, {playlist_index}, {upload_date}, {year}, {id}, {resolution}, {ext}. Extension is automatic unless {ext} is included.";
+                                color: #727b92;
+                                font-size: 9px;
+                                height: 12px;
+                                overflow: elide;
                             }
                             HorizontalLayout {
                                 height: 34px;

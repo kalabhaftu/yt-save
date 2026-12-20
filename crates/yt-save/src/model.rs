@@ -421,6 +421,125 @@ pub struct NamedDownloadPreset {
 
 pub const MAX_SAVED_DOWNLOAD_PRESETS: usize = 32;
 
+pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title} [{id}]";
+const MAX_FILENAME_TEMPLATE_CHARS: usize = 160;
+
+/// Validate the small filename-template language exposed to users. It intentionally accepts no
+/// yt-dlp syntax directly, so a template cannot inject a path or another command-line option.
+pub fn normalize_filename_template(value: &str) -> Result<String, String> {
+    let template = value.trim();
+    if template.is_empty() {
+        return Err("Enter a filename template.".to_owned());
+    }
+    if template.chars().count() > MAX_FILENAME_TEMPLATE_CHARS {
+        return Err(format!(
+            "Filename templates can contain at most {MAX_FILENAME_TEMPLATE_CHARS} characters."
+        ));
+    }
+
+    if template.chars().any(|character| {
+        character.is_control() || matches!(character, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '%')
+    }) {
+        return Err("Use filename characters only; paths and yt-dlp expressions are not allowed.".to_owned());
+    }
+
+    let mut has_variable = false;
+    let mut has_filename_stem = false;
+    let mut remaining = template;
+    while let Some(open) = remaining.find('{') {
+        let literal_prefix = &remaining[..open];
+        if literal_prefix.contains('}') {
+            return Err("A closing brace has no matching filename variable.".to_owned());
+        }
+        remaining = &remaining[open + 1..];
+        let Some(close) = remaining.find('}') else {
+            return Err("A filename variable is missing its closing brace.".to_owned());
+        };
+        let variable = &remaining[..close];
+        if !matches!(
+            variable,
+            "title"
+                | "creator"
+                | "channel"
+                | "playlist"
+                | "playlist_index"
+                | "upload_date"
+                | "year"
+                | "id"
+                | "resolution"
+                | "ext"
+        ) {
+            return Err(format!("Unsupported filename variable: {{{variable}}}."));
+        }
+        if variable == "ext" {
+            if !remaining[close + 1..].is_empty() {
+                return Err("The {ext} variable must be the final filename text.".to_owned());
+            }
+            if !literal_prefix.ends_with('.') {
+                return Err("Place a period immediately before the final {ext} variable.".to_owned());
+            }
+        } else {
+            has_filename_stem = true;
+        }
+        has_variable = true;
+        remaining = &remaining[close + 1..];
+    }
+    if remaining.contains('}') {
+        return Err("A closing brace has no matching filename variable.".to_owned());
+    }
+    if !has_variable || !has_filename_stem {
+        return Err("Add a filename variable other than {ext}, such as {title}.".to_owned());
+    }
+    Ok(template.to_owned())
+}
+
+/// Convert validated user placeholders to documented yt-dlp output-template fields.
+pub fn yt_dlp_output_template(value: &str) -> Result<String, String> {
+    let template = normalize_filename_template(value)?;
+    let mut output = String::with_capacity(template.len() + 40);
+    let mut remaining = template.as_str();
+    let mut has_extension = false;
+    while let Some(open) = remaining.find('{') {
+        output.push_str(&remaining[..open]);
+        let token_start = open + 1;
+        let close = remaining[token_start..]
+            .find('}')
+            .expect("normalization checks closing braces")
+            + token_start;
+        let variable = &remaining[token_start..close];
+        let field = match variable {
+            "title" => "title",
+            "creator" => "uploader",
+            "channel" => "channel",
+            "playlist" => "playlist_title",
+            "playlist_index" => "playlist_index",
+            "upload_date" => "upload_date",
+            "year" => {
+                output.push_str("%(upload_date>%Y)s");
+                remaining = &remaining[close + 1..];
+                continue;
+            }
+            "id" => "id",
+            "resolution" => "resolution",
+            "ext" => {
+                has_extension = true;
+                "ext"
+            }
+            _ => unreachable!("normalization validates filename variables"),
+        };
+        output.push_str("%(");
+        output.push_str(field);
+        output.push_str(")s");
+        remaining = &remaining[close + 1..];
+    }
+    output.push_str(remaining);
+    if !has_extension {
+        output.push_str(".%(ext)s");
+    }
+    // Keep the existing per-playlist folder behavior for every filename template.
+    Ok(format!("%(playlist_title|.)s/{output}"))
+}
+
 /// Keeps preset labels compact and safe to show in the native UI.
 pub fn normalize_saved_download_preset_name(value: &str) -> Option<String> {
     let name = value.trim();
@@ -848,6 +967,8 @@ pub struct DownloadRecord {
     pub download_speed_limit_bytes_per_second: u64,
     /// Destination directory captured when this queue item was added.
     pub download_directory: String,
+    /// Validated filename pattern captured when this queue item was added.
+    pub filename_template: String,
     pub title: String,
     pub source: String,
     pub status: String,
@@ -891,6 +1012,7 @@ impl DownloadRecord {
             selected_format_id: None,
             download_speed_limit_bytes_per_second: 0,
             download_directory: String::new(),
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             title: "Waiting for media details".to_owned(),
             source: String::new(),
             status: "Queued".to_owned(),
@@ -1402,5 +1524,50 @@ mod tests {
 
     fn recovered_default_presets() -> DownloadPresets {
         DownloadPresets::from_database_values(None, None, None, None, None)
+    }
+
+    #[test]
+    fn filename_templates_map_only_supported_metadata_tokens() {
+        assert_eq!(
+            yt_dlp_output_template("{creator} - {title} [{id}] ({year})"),
+            Ok("%(playlist_title|.)s/%(uploader)s - %(title)s [%(id)s] (%(upload_date>%Y)s).%(ext)s".to_owned())
+        );
+        assert_eq!(
+            yt_dlp_output_template("{title}.{ext}"),
+            Ok("%(playlist_title|.)s/%(title)s.%(ext)s".to_owned())
+        );
+        assert_eq!(
+            yt_dlp_output_template(
+                "{channel} {playlist} {playlist_index} {upload_date} {resolution}.{ext}"
+            ),
+            Ok("%(playlist_title|.)s/%(channel)s %(playlist_title)s %(playlist_index)s %(upload_date)s %(resolution)s.%(ext)s".to_owned())
+        );
+        assert_eq!(
+            yt_dlp_output_template(DEFAULT_FILENAME_TEMPLATE),
+            Ok("%(playlist_title|.)s/%(title)s [%(id)s].%(ext)s".to_owned())
+        );
+    }
+
+    #[test]
+    fn filename_templates_reject_paths_unbalanced_braces_and_raw_expressions() {
+        for invalid in [
+            "",
+            "{title}/folder",
+            "../{title}",
+            "{title}% (upload_date)s",
+            "{unknown}",
+            "{title",
+            "} {title}",
+            "{title}}",
+            "static name",
+            "{ext} {title}",
+            "{title}{ext} suffix",
+            "{title}{ext}",
+            "{title} {ext}",
+            "{ext}",
+        ] {
+            assert!(normalize_filename_template(invalid).is_err(), "accepted {invalid:?}");
+        }
+        assert_eq!(normalize_filename_template("  {title} [{id}]  "), Ok(DEFAULT_FILENAME_TEMPLATE.to_owned()));
     }
 }

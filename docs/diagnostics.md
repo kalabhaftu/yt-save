@@ -4,4 +4,4 @@ Yt Save writes application and error logs, including panic locations, to `logs\y
 
 The default log level is `info`. To collect more operational detail when launching from PowerShell, set `$env:RUST_LOG = "yt_save=debug"` before starting the app.
 
-The app does not log raw yt-dlp output or cookie values. Logs can still contain ordinary operating-system error details, so review them before sharing.
+If the log directory cannot be opened at startup, or the log file later stops accepting writes, logging falls back to stderr so those failures do not stop downloads. The app does not log raw yt-dlp output or cookie values. Logs can still contain ordinary operating-system error details, so review them before sharing.

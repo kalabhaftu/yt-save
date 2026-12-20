@@ -1,6 +1,45 @@
 use super::*;
 
 impl Store {
+    /// Loads the validated user filename pattern, falling back to the app default for older or
+    /// invalid settings.
+    pub async fn load_filename_template(&self) -> Result<String> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let template = setting_value(connection, "filename_template")?;
+                Ok(template
+                    .as_deref()
+                    .and_then(|value| normalize_filename_template(value).ok())
+                    .unwrap_or_else(|| DEFAULT_FILENAME_TEMPLATE.to_owned()))
+            })
+        })
+        .await
+        .context("join filename template read")?
+    }
+
+    /// Saves a validated filename pattern for queue items created later.
+    pub async fn set_filename_template(&self, value: String, updated_at: i64) -> Result<()> {
+        let template = normalize_filename_template(&value).map_err(anyhow::Error::msg)?;
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('filename_template', :value, :updated)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
+                    named_params! { ":value": template, ":updated": updated_at },
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join filename template write")??;
+        Ok(())
+    }
+
     /// Loads the media-type folder rule, enabled by default for new installations.
     pub async fn load_organize_media_folders(&self) -> Result<bool> {
         let store = self.clone();
@@ -646,7 +685,7 @@ impl Store {
         Ok(())
     }
 
-    /// Updates all New download format defaults, including the per-job speed cap, atomically.
+    /// Updates defaults without letting an older form snapshot replace a newer speed cap.
     pub async fn set_download_presets(
         &self,
         presets: DownloadPresets,
@@ -655,8 +694,13 @@ impl Store {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             store.with_connection(|connection| {
-                let [(_, mode), (_, audio_format), (_, audio_quality), (_, video_quality), (_, speed_limit)] =
-                    presets.database_values();
+                let [
+                    (_, mode),
+                    (_, audio_format),
+                    (_, audio_quality),
+                    (_, video_quality),
+                    (_, speed_limit),
+                ] = presets.database_values();
                 connection.execute(
                     "INSERT INTO app_settings (key, value, updated_at)
                      VALUES
@@ -666,7 +710,8 @@ impl Store {
                         ('new_download_video_quality', :video_quality, :updated),
                         ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated)
                      ON CONFLICT(key) DO UPDATE SET
-                        value = excluded.value, updated_at = excluded.updated_at",
+                        value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
                     named_params! {
                         ":mode": mode,
                         ":audio_format": audio_format,
@@ -685,6 +730,7 @@ impl Store {
     }
 
     /// Saves the selected download-rate cap for future queue items.
+    #[cfg(test)]
     pub async fn set_download_speed_limit(
         &self,
         bytes_per_second: u64,
@@ -698,7 +744,8 @@ impl Store {
                     "INSERT INTO app_settings (key, value, updated_at)
                      VALUES ('new_download_speed_limit_bytes_per_second', :value, :updated)
                      ON CONFLICT(key) DO UPDATE SET
-                        value = excluded.value, updated_at = excluded.updated_at",
+                        value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
                     named_params! { ":value": bytes_per_second, ":updated": updated_at },
                 )?;
                 Ok(())

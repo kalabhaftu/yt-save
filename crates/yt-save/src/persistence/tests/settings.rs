@@ -282,6 +282,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         download_speed_limit_bytes_per_second: 500_000,
     };
     store.set_download_presets(audio_presets, 10).await.unwrap();
+    assert_eq!(store.load_download_presets().await.unwrap(), audio_presets);
     store.set_download_speed_limit(2_000_000, 15).await.unwrap();
     drop(store);
 
@@ -302,7 +303,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let reopened = Store::open(db_path).unwrap();
     assert_eq!(
         reopened.load_download_presets().await.unwrap(),
-        DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..presets }
+        presets
     );
     reopened
             .with_connection(|connection| {
@@ -327,6 +328,21 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     assert_eq!(recovered.audio_quality, AudioQuality::Best);
     assert_eq!(recovered.video_quality, VideoQuality::Best);
     assert_eq!(recovered.download_speed_limit_bytes_per_second, 0);
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
+
+#[tokio::test]
+async fn filename_template_setting_validates_and_round_trips() {
+    let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(temp_dir.join("state.sqlite")).unwrap();
+    assert_eq!(store.load_filename_template().await.unwrap(), DEFAULT_FILENAME_TEMPLATE);
+
+    let template = "{creator} - {title} [{id}]".to_owned();
+    store.set_filename_template(template.clone(), 10).await.unwrap();
+    assert_eq!(store.load_filename_template().await.unwrap(), template);
+
+    assert!(store.set_filename_template("../{title}".to_owned(), 11).await.is_err());
+    assert_eq!(store.load_filename_template().await.unwrap(), template);
     std::fs::remove_dir_all(temp_dir).unwrap();
 }
 

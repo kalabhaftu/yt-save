@@ -86,6 +86,88 @@ async fn scheduled_items_stay_waiting_on_shutdown_and_pause_explicitly() {
     std::fs::remove_dir_all(temp_dir).unwrap();
 }
 
+#[test]
+fn successful_recurring_run_copies_settings_and_schedules_a_distinct_next_record() {
+    let mut completed = DownloadRecord::queued(
+        "completed-run".to_owned(),
+        "https://example.test/playlist".to_owned(),
+        1_000,
+    );
+    completed.status = "Completed".to_owned();
+    completed.updated_at = 2_000;
+    completed.priority = 1;
+    completed.playlist_index = Some(7);
+    completed.playlist_group_id = Some("playlist-group".to_owned());
+    completed.playlist_group_title = Some("Playlist title".to_owned());
+    completed.download_mode = DownloadMode::AudioOnly;
+    completed.audio_format = crate::model::AudioFormat::Mp3;
+    completed.audio_quality = crate::model::AudioQuality::K192;
+    completed.video_quality = crate::model::VideoQuality::P720;
+    completed.selected_format_id = Some("audio-140".to_owned());
+    completed.download_speed_limit_bytes_per_second = 2_000_000;
+    completed.filename_template = "{channel} - {title} [{id}]".to_owned();
+    completed.download_directory = "C:/Media/Music".to_owned();
+    completed.subtitle_languages = "en,fr".to_owned();
+    completed.subtitle_format = crate::model::SubtitleFormat::Srt;
+    completed.include_auto_subtitles = true;
+    completed.title = "A playlist item".to_owned();
+    completed.source = "Example".to_owned();
+    completed.schedule_repeat_interval_seconds = Some(crate::model::SCHEDULE_REPEAT_INTERVAL_DAILY);
+
+    let next = next_recurring_download(&completed).unwrap().unwrap();
+
+    assert_ne!(next.id, completed.id);
+    assert_eq!(next.url, completed.url);
+    assert_eq!(next.scheduled_at, Some(2_000 + crate::model::SCHEDULE_REPEAT_INTERVAL_DAILY));
+    assert_eq!(next.schedule_repeat_interval_seconds, completed.schedule_repeat_interval_seconds);
+    assert_eq!(next.status, "Waiting for schedule");
+    assert_eq!(next.priority, completed.priority);
+    assert_eq!(next.playlist_index, completed.playlist_index);
+    assert_eq!(next.playlist_group_id, completed.playlist_group_id);
+    assert_eq!(next.playlist_group_title, completed.playlist_group_title);
+    assert_eq!(next.download_mode, completed.download_mode);
+    assert_eq!(next.audio_format, completed.audio_format);
+    assert_eq!(next.audio_quality, completed.audio_quality);
+    assert_eq!(next.video_quality, completed.video_quality);
+    assert_eq!(next.selected_format_id, completed.selected_format_id);
+    assert_eq!(
+        next.download_speed_limit_bytes_per_second,
+        completed.download_speed_limit_bytes_per_second
+    );
+    assert_eq!(next.download_directory, completed.download_directory);
+    assert_eq!(next.filename_template, completed.filename_template);
+    assert_eq!(next.subtitle_languages, completed.subtitle_languages);
+    assert_eq!(next.subtitle_format, completed.subtitle_format);
+    assert_eq!(next.include_auto_subtitles, completed.include_auto_subtitles);
+    assert_eq!(next.title, completed.title);
+    assert_eq!(next.source, completed.source);
+}
+
+#[tokio::test]
+async fn recurring_runs_get_separate_output_directories() {
+    let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mut first_run = DownloadRecord::queued(
+        "first-run".to_owned(),
+        "https://example.test/media".to_owned(),
+        1_000,
+    );
+    first_run.schedule_repeat_interval_seconds = Some(crate::model::SCHEDULE_REPEAT_INTERVAL_DAILY);
+    first_run.download_directory = temp_dir.to_string_lossy().into_owned();
+    let mut second_run = first_run.clone();
+    second_run.id = "second-run".to_owned();
+
+    let first_directory = prepare_recurring_run_output_directory(&first_run).await.unwrap();
+    let second_directory = prepare_recurring_run_output_directory(&second_run).await.unwrap();
+
+    assert_ne!(first_directory, second_directory);
+    assert!(first_directory.ends_with(Path::new("Scheduled Runs").join("first-run")));
+    assert!(second_directory.ends_with(Path::new("Scheduled Runs").join("second-run")));
+    assert!(first_directory.is_dir());
+    assert!(second_directory.is_dir());
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
+
 #[tokio::test]
 async fn cancel_all_cancels_pending_rows_and_signals_active_workers() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", Uuid::new_v4()));

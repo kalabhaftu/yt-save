@@ -1,6 +1,6 @@
 use crate::model::DownloadRecord;
 
-const HISTORY_COLUMNS: [&str; 30] = [
+const HISTORY_COLUMNS: [&str; 31] = [
     "id",
     "url",
     "queue_order",
@@ -149,7 +149,7 @@ mod tests {
         ));
         assert!(
             csv.contains(
-                "\"C:\\Media\\item.mp4\",\"\",\"1700000000\",\"1700000060\",\"0\",\"\",\"1700000030\"\r\n"
+                "\"C:\\Media\\item.mp4\",\"\",\"1700000000\",\"1700000060\",\"0\",\"\",\"1700000030\",\"\"\r\n"
             )
         );
     }

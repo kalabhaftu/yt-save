@@ -23,7 +23,7 @@ use crate::{
     model::{
         AudioFormat, AudioQuality, DownloadMode, MediaMetadata, SubtitleFormat, VideoQuality,
         download_speed_limit_argument, is_safe_format_id, normalize_download_speed_limit,
-        normalize_subtitle_languages,
+        normalize_subtitle_languages, yt_dlp_output_template, DEFAULT_FILENAME_TEMPLATE,
     },
 };
 
@@ -32,7 +32,9 @@ const OUTPUT_PREFIX: &str = "__YT_SAVE_OUTPUT__";
 const SUBTITLE_OUTPUT_PREFIX: &str = "__YT_SAVE_SUBTITLE_OUTPUT__";
 const METADATA_OUTPUT_PREFIX: &str = "__YT_SAVE_METADATA_OUTPUT__";
 const THUMBNAIL_OUTPUT_PREFIX: &str = "__YT_SAVE_THUMBNAIL_OUTPUT__";
+#[cfg(test)]
 const OUTPUT_TEMPLATE: &str = "%(playlist_title|.)s/%(title)s [%(id)s].%(ext)s";
+const MAX_METADATA_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const PLAYLIST_PAGE_SIZE: usize = 50;
 
 #[derive(Debug)]
@@ -50,7 +52,7 @@ pub(crate) fn is_retryable_engine_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.downcast_ref::<RetryableEngineError>().is_some())
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct DownloadOptions {
     mode: DownloadMode,
     audio_format: AudioFormat,
@@ -63,6 +65,26 @@ pub(crate) struct DownloadOptions {
     download_speed_limit_bytes_per_second: u64,
     output_directory: Option<PathBuf>,
     selected_format_id: Option<String>,
+    filename_template: String,
+}
+
+impl Default for DownloadOptions {
+    fn default() -> Self {
+        Self {
+            mode: DownloadMode::default(),
+            audio_format: AudioFormat::default(),
+            audio_quality: AudioQuality::default(),
+            video_quality: VideoQuality::default(),
+            subtitle_languages: String::new(),
+            subtitle_format: SubtitleFormat::default(),
+            include_auto_subtitles: false,
+            concurrent_fragments: 0,
+            download_speed_limit_bytes_per_second: 0,
+            output_directory: None,
+            selected_format_id: None,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+        }
+    }
 }
 
 impl DownloadOptions {
@@ -83,7 +105,13 @@ impl DownloadOptions {
             download_speed_limit_bytes_per_second: 0,
             output_directory: None,
             selected_format_id: None,
+            filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
         }
+    }
+
+    pub(crate) fn with_filename_template(mut self, filename_template: String) -> Self {
+        self.filename_template = filename_template;
+        self
     }
 
     pub(crate) fn with_video_quality(mut self, video_quality: VideoQuality) -> Self {
@@ -416,7 +444,7 @@ impl DownloadEngine {
         }
         if !output.status.success() {
             let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            return Err(yt_dlp_error(&message));
+            return Err(self.yt_dlp_error(&message));
         }
         let json: serde_json::Value = serde_json::from_slice(&output.stdout)
             .context("parse yt-dlp's JSON metadata response")?;
@@ -457,11 +485,9 @@ impl DownloadEngine {
         if signal_requested(signal) != JobSignal::Continue {
             return Ok(outcome_for_signal(signal_requested(signal)));
         }
-        let subtitle_only = options.mode == DownloadMode::SubtitlesOnly;
-        let metadata_only = options.mode == DownloadMode::MetadataOnly;
-        let thumbnail_only = options.mode == DownloadMode::ThumbnailOnly;
         let sidecar_output_directory =
             options.output_directory.clone().unwrap_or_else(|| self.output_directory.clone());
+        let download_mode = options.mode;
         self.require_yt_dlp()?;
         let mut command = self.download_command(url, playlist_index, options)?;
         let mut cookie_lease = self.attach_cookie_lease(url, &mut command).await?;
@@ -558,57 +584,110 @@ impl DownloadEngine {
         }
         if !status.success() {
             warn!(code = ?status.code(), "yt-dlp download failed");
-            return Err(yt_dlp_error(stderr.trim()));
+            return Err(self.yt_dlp_error(stderr.trim()));
         }
-        if subtitle_only {
-            let path = output_path.take().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "yt-dlp exited successfully but wrote no matching subtitle sidecar. Check the selected language and caption type."
-                )
-            })?;
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() { path } else { sidecar_output_directory.join(path) };
-            if !path.is_file() {
-                bail!(
-                    "yt-dlp reported a subtitle path that does not exist: {}",
-                    path.file_name().and_then(|name| name.to_str()).unwrap_or("subtitle")
-                );
+        let output_path = self
+            .verify_download_output(download_mode, output_path, &sidecar_output_directory)
+            .await?;
+        Ok(EngineOutcome::Completed(DownloadResult { output_path: Some(output_path) }))
+    }
+
+    async fn verify_download_output(
+        &self,
+        mode: DownloadMode,
+        reported_path: Option<String>,
+        output_directory: &Path,
+    ) -> Result<String> {
+        let missing_output_message = match mode {
+            DownloadMode::SubtitlesOnly => {
+                "yt-dlp exited successfully but wrote no matching subtitle sidecar. Check the selected language and caption type."
             }
-            output_path = Some(path.to_string_lossy().into_owned());
-        }
-        if metadata_only {
-            let path = output_path.take().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "yt-dlp finished without reporting an info JSON file. This extractor may not provide metadata output."
-                )
-            })?;
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() { path } else { sidecar_output_directory.join(path) };
-            if !path.is_file() {
-                bail!(
-                    "yt-dlp reported a metadata path that does not exist: {}",
-                    path.file_name().and_then(|name| name.to_str()).unwrap_or("metadata.info.json")
-                );
+            DownloadMode::MetadataOnly => {
+                "yt-dlp finished without reporting an info JSON file. This extractor may not provide metadata output."
             }
-            output_path = Some(path.to_string_lossy().into_owned());
-        }
-        if thumbnail_only {
-            let path = output_path.take().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "yt-dlp finished without reporting a thumbnail file. This extractor may not provide a downloadable thumbnail."
-                )
-            })?;
-            let path = PathBuf::from(path);
-            let path = if path.is_absolute() { path } else { sidecar_output_directory.join(path) };
-            if !path.is_file() {
-                bail!(
-                    "yt-dlp reported a thumbnail path that does not exist: {}",
-                    path.file_name().and_then(|name| name.to_str()).unwrap_or("thumbnail image")
-                );
+            DownloadMode::ThumbnailOnly => {
+                "yt-dlp finished without reporting a thumbnail file. This extractor may not provide a downloadable thumbnail."
             }
-            output_path = Some(path.to_string_lossy().into_owned());
+            _ => "yt-dlp exited successfully but did not report an output file.",
+        };
+        let reported_path = reported_path.ok_or_else(|| anyhow::anyhow!(missing_output_message))?;
+        let path = PathBuf::from(reported_path);
+        let path = if path.is_absolute() { path } else { output_directory.join(path) };
+        let metadata =
+            tokio::fs::metadata(&path).await.context("inspect the output reported by yt-dlp")?;
+        if !metadata.is_file() {
+            bail!("yt-dlp's reported output is not a regular file.");
         }
-        Ok(EngineOutcome::Completed(DownloadResult { output_path }))
+        if metadata.len() == 0 {
+            bail!("yt-dlp produced an empty output file; the download may be incomplete.");
+        }
+
+        match mode {
+            DownloadMode::MetadataOnly => {
+                if metadata.len() > MAX_METADATA_SIDECAR_BYTES {
+                    bail!("The metadata sidecar is too large to validate safely (limit: 64 MiB).");
+                }
+                let bytes =
+                    tokio::fs::read(&path).await.context("read the yt-dlp metadata sidecar")?;
+                let value: serde_json::Value =
+                    serde_json::from_slice(&bytes).context("parse the yt-dlp metadata sidecar")?;
+                if !value.is_object() {
+                    bail!("The metadata sidecar is not a valid yt-dlp JSON object.");
+                }
+            }
+            DownloadMode::ThumbnailOnly => verify_thumbnail_header(&path).await?,
+            DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly => {
+                self.verify_media_streams(&path, mode).await?;
+            }
+            DownloadMode::SubtitlesOnly => {}
+        }
+
+        Ok(path.to_string_lossy().into_owned())
+    }
+
+    async fn verify_media_streams(&self, path: &Path, mode: DownloadMode) -> Result<()> {
+        if !self.dependencies.ffprobe.is_file() {
+            return Ok(());
+        }
+        let mut command = Command::new(&self.dependencies.ffprobe);
+        command
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "json"])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            command.output(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("FFprobe media validation timed out after 30 seconds."))?
+        .context("start FFprobe media validation")?;
+        if !output.status.success() {
+            bail!(
+                "FFprobe could not read the completed media file; it may be incomplete or corrupt."
+            );
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("parse FFprobe media validation output")?;
+        let streams = value
+            .get("streams")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("FFprobe did not report any media streams."))?;
+        let has_video = streams.iter().any(|stream| {
+            stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("video")
+        });
+        let has_audio = streams.iter().any(|stream| {
+            stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("audio")
+        });
+        let expected_stream_found = media_streams_match_mode(mode, has_video, has_audio);
+        if !expected_stream_found {
+            bail!("The completed file does not contain the requested audio or video stream.");
+        }
+        Ok(())
     }
 
     fn base_command(&self) -> Command {
@@ -637,6 +716,15 @@ impl DownloadEngine {
         Ok(())
     }
 
+    fn yt_dlp_error(&self, value: &str) -> anyhow::Error {
+        let message = readable_engine_error(value, self.dependencies.deno.is_file());
+        if is_transient_yt_dlp_error(value) {
+            anyhow::Error::new(RetryableEngineError(message))
+        } else {
+            anyhow::anyhow!(message)
+        }
+    }
+
     fn download_command(
         &self,
         url: &str,
@@ -654,11 +742,15 @@ impl DownloadEngine {
             }
             if matches!(
                 options.mode,
-                DownloadMode::SubtitlesOnly | DownloadMode::MetadataOnly | DownloadMode::ThumbnailOnly
+                DownloadMode::SubtitlesOnly
+                    | DownloadMode::MetadataOnly
+                    | DownloadMode::ThumbnailOnly
             ) {
                 bail!("Exact media formats cannot be selected for sidecar-only downloads.");
             }
         }
+        let output_template =
+            yt_dlp_output_template(&options.filename_template).map_err(anyhow::Error::msg)?;
         let mut command = self.base_command();
         command
             .arg("--no-warnings")
@@ -676,7 +768,7 @@ impl DownloadEngine {
             .arg("--paths")
             .arg(format!("home:{}", output_directory.display()))
             .arg("--output")
-            .arg(OUTPUT_TEMPLATE);
+            .arg(output_template);
         if let Some(rate) =
             download_speed_limit_argument(options.download_speed_limit_bytes_per_second)
         {
@@ -779,9 +871,7 @@ impl DownloadEngine {
                     .arg("--skip-download")
                     .arg("--write-thumbnail")
                     .arg("--print")
-                    .arg(format!(
-                        "after_move:{THUMBNAIL_OUTPUT_PREFIX}%(thumbnails.-1.filepath)s"
-                    ))
+                    .arg(format!("after_move:{THUMBNAIL_OUTPUT_PREFIX}%(thumbnails.-1.filepath)s"))
                     .arg("--no-simulate");
             }
         }
@@ -1016,6 +1106,7 @@ fn parse_number<T: std::str::FromStr>(value: &str) -> Option<T> {
     value.trim().parse().ok()
 }
 
+#[cfg(test)]
 fn yt_dlp_error(value: &str) -> anyhow::Error {
     let message = readable_error(value);
     if is_transient_yt_dlp_error(value) {
@@ -1079,6 +1170,64 @@ fn readable_error(value: &str) -> String {
         "yt-dlp could not process this media. Check that it is publicly accessible and try again."
             .to_owned()
     }
+}
+
+fn media_streams_match_mode(mode: DownloadMode, has_video: bool, has_audio: bool) -> bool {
+    match mode {
+        DownloadMode::Video => has_video && has_audio,
+        DownloadMode::VideoOnly => has_video,
+        DownloadMode::AudioOnly => has_audio,
+        _ => true,
+    }
+}
+
+fn readable_engine_error(value: &str, deno_available: bool) -> String {
+    let message = value.to_ascii_lowercase();
+    if message.contains("yt-dlp-ejs")
+        || (deno_available && message.contains("challenge solver scripts"))
+    {
+        "This yt-dlp installation is missing its JavaScript challenge components. Restore or update the verified yt-dlp dependency, then try again.".to_owned()
+    } else if !deno_available
+        && (message.contains("no supported javascript runtime")
+            || message.contains("javascript runtime could not be found")
+            || message.contains("javascript challenge")
+            || message.contains("challenge solver scripts")
+            || message.contains("signature extraction failed")
+            || message.contains("nsig extraction failed"))
+    {
+        "This media site needs JavaScript challenge solving, but the bundled Deno runtime is missing. Restore or reinstall the Deno dependency and try again.".to_owned()
+    } else {
+        readable_error(value)
+    }
+}
+
+async fn verify_thumbnail_header(path: &Path) -> Result<()> {
+    let mut file = tokio::fs::File::open(path).await.context("open downloaded thumbnail")?;
+    let mut header = [0_u8; 4096];
+    let count = file.read(&mut header).await.context("read downloaded thumbnail header")?;
+    if !is_recognized_image_header(&header[..count]) {
+        bail!("yt-dlp's thumbnail output is not a recognized image file.");
+    }
+    Ok(())
+}
+
+fn is_recognized_image_header(header: &[u8]) -> bool {
+    header.starts_with(b"\x89PNG\r\n\x1a\n")
+        || header.starts_with(b"\xff\xd8\xff")
+        || header.starts_with(b"GIF87a")
+        || header.starts_with(b"GIF89a")
+        || header.starts_with(b"BM")
+        || header.starts_with(b"II*\0")
+        || header.starts_with(b"MM\0*")
+        || header.starts_with(b"II+\0")
+        || header.starts_with(b"MM\0+")
+        || (header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP")
+        || (header.len() >= 12
+            && &header[4..8] == b"ftyp"
+            && ["avif", "avis", "heic", "heix"]
+                .iter()
+                .any(|brand| &header[8..12] == brand.as_bytes()))
+        || header.windows(4).any(|window| window == b"<svg")
 }
 
 fn url_host(value: &str) -> &str {
@@ -1202,6 +1351,75 @@ mod tests {
         let unknown = parse_progress_line("downloading|500|NA|NA|NA|NA").unwrap();
         assert_eq!(unknown.percent(), None);
         assert_eq!(unknown.speed_bytes_per_second, None);
+    }
+
+    #[test]
+    fn output_validation_recognizes_common_image_formats_and_rejects_other_files() {
+        for header in [
+            &b"\x89PNG\r\n\x1a\nimage"[..],
+            &b"\xff\xd8\xff\xe0jpeg"[..],
+            &b"GIF89a"[..],
+            &b"RIFF0000WEBP"[..],
+            &b"<svg xmlns=\"http://www.w3.org/2000/svg\">"[..],
+        ] {
+            assert!(is_recognized_image_header(header));
+        }
+        assert!(!is_recognized_image_header(b"not an image"));
+    }
+
+    #[tokio::test]
+    async fn output_validation_rejects_empty_or_invalid_metadata_and_accepts_json_objects() {
+        let root = std::env::temp_dir().join(format!("yt-save-output-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let engine = DownloadEngine::new(
+            DependencyPaths {
+                directory: root.clone(),
+                yt_dlp: root.join("yt-dlp.exe"),
+                deno: root.join("deno.exe"),
+                ffmpeg: root.join("ffmpeg.exe"),
+                ffprobe: root.join("ffprobe.exe"),
+            },
+            root.clone(),
+        );
+
+        let empty = root.join("empty.info.json");
+        std::fs::write(&empty, []).unwrap();
+        assert!(
+            engine
+                .verify_download_output(
+                    DownloadMode::MetadataOnly,
+                    Some(empty.to_string_lossy().into_owned()),
+                    &root,
+                )
+                .await
+                .is_err()
+        );
+
+        let invalid = root.join("invalid.info.json");
+        std::fs::write(&invalid, b"not json").unwrap();
+        assert!(
+            engine
+                .verify_download_output(
+                    DownloadMode::MetadataOnly,
+                    Some(invalid.to_string_lossy().into_owned()),
+                    &root,
+                )
+                .await
+                .is_err()
+        );
+
+        let valid = root.join("valid.info.json");
+        std::fs::write(&valid, br#"{"id":"fixture","title":"Fixture"}"#).unwrap();
+        let verified = engine
+            .verify_download_output(
+                DownloadMode::MetadataOnly,
+                Some(valid.to_string_lossy().into_owned()),
+                &root,
+            )
+            .await
+            .unwrap();
+        assert_eq!(PathBuf::from(verified), valid);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1376,6 +1594,32 @@ mod tests {
 
         let output_flag = arguments.iter().position(|argument| argument == "--output").unwrap();
         assert_eq!(arguments.get(output_flag + 1).map(String::as_str), Some(OUTPUT_TEMPLATE));
+
+        let custom_arguments = engine
+            .download_command(
+                "https://example.test/watch/123",
+                None,
+                DownloadOptions::default()
+                    .with_filename_template("{creator} - {title} [{id}]".to_owned()),
+            )
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let custom_output_flag =
+            custom_arguments.iter().position(|argument| argument == "--output").unwrap();
+        assert_eq!(
+            custom_arguments.get(custom_output_flag + 1).map(String::as_str),
+            Some("%(playlist_title|.)s/%(uploader)s - %(title)s [%(id)s].%(ext)s")
+        );
+
+        let invalid_template = engine.download_command(
+            "https://example.test/watch/123",
+            None,
+            DownloadOptions::default().with_filename_template("../{title}".to_owned()),
+        );
+        assert!(invalid_template.is_err());
         let paths_flag = arguments.iter().position(|argument| argument == "--paths").unwrap();
         assert_eq!(
             arguments.get(paths_flag + 1).map(String::as_str),
@@ -1383,6 +1627,17 @@ mod tests {
         );
         assert_eq!(arguments.last().map(String::as_str), Some("https://example.test/watch/123"));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ffprobe_validation_requires_streams_for_the_selected_mode() {
+        assert!(media_streams_match_mode(DownloadMode::Video, true, true));
+        assert!(!media_streams_match_mode(DownloadMode::Video, true, false));
+        assert!(!media_streams_match_mode(DownloadMode::Video, false, true));
+        assert!(media_streams_match_mode(DownloadMode::VideoOnly, true, false));
+        assert!(!media_streams_match_mode(DownloadMode::VideoOnly, false, true));
+        assert!(media_streams_match_mode(DownloadMode::AudioOnly, false, true));
+        assert!(!media_streams_match_mode(DownloadMode::AudioOnly, true, false));
     }
 
     #[test]

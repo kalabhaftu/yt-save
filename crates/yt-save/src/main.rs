@@ -59,6 +59,7 @@ struct RotatingLog {
     bytes_written: u64,
     max_file_bytes: u64,
     backup_count: usize,
+    stderr_fallback: bool,
 }
 
 impl RotatingLog {
@@ -74,7 +75,14 @@ impl RotatingLog {
         let path = directory.join(LOG_FILE_NAME);
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let bytes_written = file.metadata()?.len();
-        let mut log = Self { path, file: Some(file), bytes_written, max_file_bytes, backup_count };
+        let mut log = Self {
+            path,
+            file: Some(file),
+            bytes_written,
+            max_file_bytes,
+            backup_count,
+            stderr_fallback: false,
+        };
         if log.bytes_written >= log.max_file_bytes {
             log.rotate()?;
         }
@@ -112,10 +120,18 @@ impl RotatingLog {
         self.file = Some(file);
         Ok(())
     }
-}
 
-impl Write for RotatingLog {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+    fn switch_to_stderr(&mut self, error: &io::Error) {
+        self.stderr_fallback = true;
+        let mut stderr = io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "Yt Save file logging failed ({:?}); continuing with stderr",
+            error.kind()
+        );
+    }
+
+    fn write_file(&mut self, buffer: &[u8]) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
@@ -134,13 +150,37 @@ impl Write for RotatingLog {
         self.bytes_written += written as u64;
         Ok(written)
     }
+}
+
+impl Write for RotatingLog {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        if self.stderr_fallback {
+            return io::stderr().lock().write(buffer);
+        }
+        match self.write_file(buffer) {
+            Ok(written) => Ok(written),
+            Err(error) => {
+                self.switch_to_stderr(&error);
+                io::stderr().lock().write(buffer)
+            }
+        }
+    }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.file
-            .as_mut()
-            .context("application log file is not open")
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .flush()
+        if self.stderr_fallback {
+            return io::stderr().lock().flush();
+        }
+        let result = match self.file.as_mut() {
+            Some(file) => file.flush(),
+            None => Err(io::Error::other("application log file is not open")),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.switch_to_stderr(&error);
+                io::stderr().lock().flush()
+            }
+        }
     }
 }
 

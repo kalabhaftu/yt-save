@@ -1,6 +1,52 @@
 use super::super::*;
 
 #[tokio::test]
+async fn media_archive_survives_history_removal_and_distinguishes_variants() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite")).unwrap();
+    let output = directory.join("media.mp4");
+    std::fs::write(&output, b"media").unwrap();
+    let mut original = DownloadRecord::queued("original".into(), "https://example.test/watch".into(), 1);
+    original.source = "Example".into();
+    original.media_id = Some("item".into());
+    original.status = "Downloading".into();
+    store.save_download(original.clone()).await.unwrap();
+
+    let mut candidate = original.clone();
+    candidate.id = "candidate".into();
+    assert_eq!(store.find_duplicate_media(&candidate).await.unwrap().unwrap().status, "Downloading");
+    candidate.download_mode = DownloadMode::AudioOnly;
+    assert!(store.find_duplicate_media(&candidate).await.unwrap().is_none());
+    candidate.download_mode = DownloadMode::Video;
+    original.status = "Completed".into();
+    original.output_path = Some(output.to_string_lossy().into_owned());
+    assert!(store.finish_download(original).await.unwrap());
+    assert!(store.remove_download("original").await.unwrap());
+    assert_eq!(store.find_duplicate_media(&candidate).await.unwrap().unwrap().status, "Completed");
+    std::fs::remove_file(output).unwrap();
+    assert!(store.find_duplicate_media(&candidate).await.unwrap().is_none());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn generic_media_ids_are_scoped_to_the_host() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite")).unwrap();
+    let mut first = DownloadRecord::queued("first".into(), "https://one.test/watch".into(), 1);
+    first.source = "Generic".into();
+    first.media_id = Some("same".into());
+    store.save_download(first.clone()).await.unwrap();
+    first.id = "second".into();
+    first.url = "https://two.test/watch".into();
+    assert!(store.find_duplicate_media(&first).await.unwrap().is_none());
+    first.url = "https://one.test/other".into();
+    assert!(store.find_duplicate_media(&first).await.unwrap().is_some());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn download_state_survives_reopening_the_database() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let db_path = temp_dir.join("state.sqlite");

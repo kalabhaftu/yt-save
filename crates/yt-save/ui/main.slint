@@ -1,4 +1,4 @@
-import { ComboBox, ListView, TextEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, ListView, TextEdit } from "std-widgets.slint";
 
 struct DownloadRowData {
     id: string,
@@ -123,6 +123,7 @@ export component MainWindow inherits Window {
     in-out property <string> download-directory: "";
     in-out property <string> filename-template: "{title} [{id}]";
     in-out property <string> collision-policy: "Preserve";
+    in-out property <bool> skip-duplicate-media: false;
     in-out property <string> status-message: "Paste a media URL to get started.";
     in-out property <bool> database-backup-in-progress: false;
     in-out property <bool> database-restore-pending: false;
@@ -233,6 +234,7 @@ export component MainWindow inherits Window {
     callback group-downloads-by-site-changed(bool);
     callback filename-template-save-requested(string);
     callback collision-policy-changed(string);
+    callback skip-duplicate-media-changed(bool);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -262,7 +264,7 @@ export component MainWindow inherits Window {
     callback concurrent-fragments-requested(string);
     callback download-presets-changed(bool, bool, bool, bool, bool, string, string, string, string);
     callback apply-saved-download-preset-requested(string);
-    callback save-saved-download-preset-requested(string, string, string, bool, string);
+    callback save-saved-download-preset-requested(string, string, string, bool, string, string);
     callback delete-saved-download-preset-requested(string);
     callback auto-retry-attempts-requested(string);
     callback open-output-requested(string);
@@ -1330,7 +1332,7 @@ export component MainWindow inherits Window {
                                     primary: true;
                                     button-height: 30px;
                                     button-min-width: 62px;
-                                    clicked => { root.save-saved-download-preset-requested(root.saved-download-preset-name-input, root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles, root.download-directory); }
+                                    clicked => { root.save-saved-download-preset-requested(root.saved-download-preset-name-input, root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles, root.download-directory, root.filename-template); }
                                 }
                                 ActionButton {
                                     label: "Remove";
@@ -1437,6 +1439,19 @@ export component MainWindow inherits Window {
                                     selected(value) => {
                                         root.collision-policy = value;
                                         root.collision-policy-changed(value);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                Text { text: "Duplicates"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                CheckBox {
+                                    text: "Skip matching downloads";
+                                    checked: root.skip-duplicate-media;
+                                    toggled => {
+                                        root.skip-duplicate-media = self.checked;
+                                        root.skip-duplicate-media-changed(self.checked);
                                     }
                                 }
                             }

@@ -510,7 +510,7 @@ impl Store {
                          progress = :progress, downloaded_bytes = :downloaded,
                          total_bytes = :total, speed_bytes_per_second = :speed,
                          eta_seconds = :eta, output_path = :output, error = :error,
-                         updated_at = :updated
+                         updated_at = :updated, media_id = :media_id, media_identity = :media_identity
                      WHERE id = :id
                        AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
                     named_params! {
@@ -526,6 +526,8 @@ impl Store {
                         ":output": record.output_path,
                         ":error": record.error,
                         ":updated": record.updated_at,
+                        ":media_id": record.media_id,
+                        ":media_identity": media_archive::media_identity(&record),
                     },
                 )?;
                 Ok(affected > 0)
@@ -616,6 +618,7 @@ impl Store {
                     },
                 )?;
                 if affected == 1 && completed {
+                    media_archive::archive_completed_media(&transaction, &record)?;
                     transaction.execute(
                         "UPDATE playlist_subscription_entries
                          SET completed_at = :completed_at, state_updated_at = :completed_at

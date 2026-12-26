@@ -447,11 +447,16 @@ pub struct NamedDownloadPreset {
     pub subtitle_format: SubtitleFormat,
     pub include_auto_subtitles: bool,
     pub download_directory: String,
+    #[serde(default = "default_filename_template")]
+    pub filename_template: String,
 }
 
 pub const MAX_SAVED_DOWNLOAD_PRESETS: usize = 32;
 
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title} [{id}]";
+fn default_filename_template() -> String {
+    DEFAULT_FILENAME_TEMPLATE.to_owned()
+}
 const MAX_FILENAME_TEMPLATE_CHARS: usize = 160;
 
 /// Validate the small output-template language exposed to users. It intentionally accepts no
@@ -952,7 +957,9 @@ impl MediaMetadata {
             webpage_url: text(first_entry, "webpage_url")
                 .or_else(|| text(value, "webpage_url"))
                 .unwrap_or_else(|| submitted_url.to_owned()),
-            source: text(value, "extractor_key")
+            source: selected_playlist_index
+                .and_then(|_| first_text(first_entry, &["extractor_key", "extractor"]))
+                .or_else(|| text(value, "extractor_key"))
                 .or_else(|| text(value, "extractor"))
                 .unwrap_or_else(|| "Supported site".to_owned()),
             creator: creator_source.and_then(|value| clean_display_text(&value, 100)),
@@ -1015,6 +1022,8 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 pub struct DownloadRecord {
     pub collision_policy: FileCollisionPolicy,
     pub id: String,
+    /// Stable extractor-scoped media identity when analysis supplies one.
+    pub media_id: Option<String>,
     pub url: String,
     /// Persisted queue position; equal ranks are resolved by SQLite rowid.
     pub queue_order: i64,
@@ -1068,6 +1077,7 @@ impl DownloadRecord {
         Self {
             collision_policy: FileCollisionPolicy::default(),
             id,
+            media_id: None,
             url,
             queue_order: 0,
             priority: 0,
@@ -1408,6 +1418,27 @@ mod tests {
         );
 
         assert_eq!(parsed.title, "Second item");
+    }
+
+    #[test]
+    fn selected_playlist_item_uses_its_extractor_when_available() {
+        let playlist = serde_json::json!({
+            "extractor_key": "PlaylistSite",
+            "entries": [
+                {"id": "one", "playlist_index": 1, "extractor_key": "OtherSite"},
+                {"id": "two", "playlist_index": 2, "extractor_key": "MediaSite"},
+                {"id": "three", "playlist_index": 3}
+            ]
+        });
+        let selected = MediaMetadata::from_yt_dlp_json_for_playlist_item(
+            &playlist, "https://example.test/list", Some(2),
+        );
+        assert_eq!(selected.id, "two");
+        assert_eq!(selected.source, "MediaSite");
+        let fallback = MediaMetadata::from_yt_dlp_json_for_playlist_item(
+            &playlist, "https://example.test/list", Some(3),
+        );
+        assert_eq!(fallback.source, "PlaylistSite");
     }
 
     #[test]

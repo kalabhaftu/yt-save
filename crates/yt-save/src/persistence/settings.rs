@@ -1,6 +1,35 @@
 use super::*;
 
 impl Store {
+    /// Duplicate suppression is opt-in for newly queued downloads.
+    pub async fn load_skip_duplicate_media(&self) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                Ok(setting_value(connection, "skip_duplicate_media")?.as_deref() == Some("true"))
+            })
+        })
+        .await
+        .context("join duplicate preference read")?
+    }
+
+    pub async fn set_skip_duplicate_media(&self, enabled: bool, updated_at: i64) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('skip_duplicate_media', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
+                    rusqlite::params![if enabled { "true" } else { "false" }, updated_at],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join duplicate preference write")?
+    }
     /// Loads the validated user filename pattern, falling back to the app default for older or
     /// invalid settings.
     pub async fn load_filename_template(&self) -> Result<String> {
@@ -270,10 +299,14 @@ impl Store {
         subtitle_format: SubtitleFormat,
         include_auto_subtitles: bool,
         download_directory: String,
+        filename_template: String,
         updated_at: i64,
     ) -> Result<Vec<NamedDownloadPreset>> {
         let name = normalize_saved_download_preset_name(&name)
             .ok_or_else(|| anyhow::anyhow!("Preset names must contain 1–40 visible characters."))?;
+        let filename_template = normalize_filename_template(&filename_template)
+            .map_err(anyhow::Error::msg)
+            .context("validate preset output pattern")?;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             store.with_connection(|connection| {
@@ -287,6 +320,7 @@ impl Store {
                     existing.subtitle_format = subtitle_format;
                     existing.include_auto_subtitles = include_auto_subtitles;
                     existing.download_directory = download_directory;
+                    existing.filename_template = filename_template;
                 } else {
                     if saved.len() >= MAX_SAVED_DOWNLOAD_PRESETS {
                         anyhow::bail!("You can save up to {MAX_SAVED_DOWNLOAD_PRESETS} presets.");
@@ -298,6 +332,7 @@ impl Store {
                         subtitle_format,
                         include_auto_subtitles,
                         download_directory,
+                        filename_template,
                     });
                 }
                 let value = serde_json::to_string(&saved).context("serialize saved presets")?;
@@ -862,6 +897,8 @@ fn normalize_saved_presets(
             continue;
         }
         preset.name = name;
+        preset.filename_template = normalize_filename_template(&preset.filename_template)
+            .unwrap_or_else(|_| DEFAULT_FILENAME_TEMPLATE.to_owned());
         preset.presets.download_speed_limit_bytes_per_second = normalize_download_speed_limit(
             preset.presets.download_speed_limit_bytes_per_second,
         );

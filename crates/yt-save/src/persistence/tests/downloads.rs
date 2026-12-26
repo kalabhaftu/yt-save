@@ -16,6 +16,7 @@ async fn download_state_survives_reopening_the_database() {
     record.audio_quality = AudioQuality::K320;
     record.video_quality = VideoQuality::P2160;
     record.filename_template = "{creator} - {title} [{id}]".to_owned();
+    record.collision_policy = FileCollisionPolicy::SeparateCopy;
     record.downloaded_bytes = Some(345);
     record.total_bytes = Some(1_000);
     record.eta_seconds = Some(12);
@@ -39,6 +40,7 @@ async fn download_state_survives_reopening_the_database() {
     assert_eq!(rows[0].audio_quality, AudioQuality::K320);
     assert_eq!(rows[0].video_quality, VideoQuality::P2160);
     assert_eq!(rows[0].filename_template, "{creator} - {title} [{id}]");
+    assert_eq!(rows[0].collision_policy, FileCollisionPolicy::SeparateCopy);
     assert!(rows[0].queue_order > 0);
     assert_eq!(rows[0].priority, 0);
     std::fs::remove_dir_all(temp_dir).unwrap();

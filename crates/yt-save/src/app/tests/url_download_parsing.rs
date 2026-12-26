@@ -111,6 +111,7 @@ fn queued_batch_records_snapshot_download_settings_and_schedule() {
         scheduled_at: Some(2_000_000_000),
         schedule_repeat_interval_seconds: None,
         organize_media_folders: true,
+        group_downloads_by_site: true,
         download_directory: "C:\\Users\\Example\\Downloads".to_owned(),
         filename_template: "{creator} - {title} [{id}]".to_owned(),
     };
@@ -140,6 +141,6 @@ fn queued_batch_records_snapshot_download_settings_and_schedule() {
     assert_eq!(record.status, "Waiting for schedule");
     assert_eq!(
         PathBuf::from(&record.download_directory),
-        PathBuf::from(&settings.download_directory).join("Music")
+        PathBuf::from(&settings.download_directory).join("media.example").join("Music")
     );
 }

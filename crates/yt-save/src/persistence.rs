@@ -11,7 +11,7 @@ use rusqlite::{
 use crate::{
     app_update::AppUpdateChannel,
     model::{
-        AudioFormat, AudioQuality, DownloadMode, DownloadPresets, DownloadRecord,
+        AudioFormat, AudioQuality, DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy,
         NamedDownloadPreset, SubtitleFormat, VideoQuality, DEFAULT_FILENAME_TEMPLATE,
         MAX_SAVED_DOWNLOAD_PRESETS,
         is_supported_schedule_repeat_interval, normalize_download_speed_limit,
@@ -19,6 +19,7 @@ use crate::{
     },
 };
 
+mod backup;
 mod downloads;
 mod settings;
 mod subscriptions;
@@ -199,7 +200,8 @@ impl Store {
                     schedule_repeat_interval_seconds INTEGER,
                     selected_format_id TEXT,
                     download_speed_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0,
-                    filename_template TEXT NOT NULL DEFAULT '{title} [{id}]'
+                    filename_template TEXT NOT NULL DEFAULT '{title} [{id}]',
+                    collision_policy TEXT NOT NULL DEFAULT 'preserve'
                  );
                  CREATE INDEX IF NOT EXISTS idx_downloads_updated_at
                     ON downloads(updated_at DESC);
@@ -318,6 +320,7 @@ impl Store {
                 ("selected_format_id", "TEXT"),
                 ("download_speed_limit_bytes_per_second", "INTEGER NOT NULL DEFAULT 0"),
                 ("filename_template", "TEXT NOT NULL DEFAULT '{title} [{id}]'"),
+                ("collision_policy", "TEXT NOT NULL DEFAULT 'preserve'"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -406,7 +409,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             download_directory, queue_rank, priority, retry_attempts, next_retry_at,
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
-            schedule_repeat_interval_seconds, filename_template
+            schedule_repeat_interval_seconds, filename_template, collision_policy
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -418,7 +421,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :priority, :retry_attempts, :next_retry_at,
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
-            :filename_template
+            :filename_template, :collision_policy
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -444,7 +447,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             schedule_repeat_interval_seconds=excluded.schedule_repeat_interval_seconds,
             selected_format_id=excluded.selected_format_id,
             download_speed_limit_bytes_per_second=excluded.download_speed_limit_bytes_per_second,
-            filename_template=excluded.filename_template",
+            filename_template=excluded.filename_template,
+            collision_policy=excluded.collision_policy",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -481,6 +485,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
                 record.download_speed_limit_bytes_per_second,
             ))?,
             ":filename_template": filename_template,
+            ":collision_policy": record.collision_policy.as_database_value(),
         },
     )?;
     Ok(())
@@ -577,7 +582,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 priority, download_directory, retry_attempts, next_retry_at,
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
-                schedule_repeat_interval_seconds, filename_template
+                schedule_repeat_interval_seconds, filename_template, collision_policy
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -617,6 +622,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 download_speed_limit_bytes_per_second: download_speed_limit_from_row(row, 31)?,
                 schedule_repeat_interval_seconds: row.get(32)?,
                 filename_template: normalized_filename_template_from_row(row, 33)?,
+                collision_policy: collision_policy_from_row(row, 34)?,
             })
         })
         .optional()?;
@@ -642,7 +648,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 priority, download_directory, retry_attempts, next_retry_at,
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
-                schedule_repeat_interval_seconds, filename_template
+                schedule_repeat_interval_seconds, filename_template, collision_policy
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -686,9 +692,15 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             download_speed_limit_bytes_per_second: download_speed_limit_from_row(row, 31)?,
             schedule_repeat_interval_seconds: row.get(32)?,
             filename_template: normalized_filename_template_from_row(row, 33)?,
+            collision_policy: collision_policy_from_row(row, 34)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn collision_policy_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<FileCollisionPolicy> {
+    let value: String = row.get(index)?;
+    Ok(FileCollisionPolicy::from_database_value(&value).unwrap_or_default())
 }
 
 fn download_mode_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<DownloadMode> {

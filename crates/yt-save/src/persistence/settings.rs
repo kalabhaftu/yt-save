@@ -76,6 +76,42 @@ impl Store {
         Ok(())
     }
 
+    /// Loads whether new jobs are grouped under their normalized URL hostname.
+    pub async fn load_group_downloads_by_site(&self) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let value = setting_value(connection, "group_downloads_by_site")?;
+                Ok(matches!(value.as_deref(), Some("true")))
+            })
+        })
+        .await
+        .context("join site folder preference read")?
+    }
+
+    /// Persists whether new jobs use their normalized URL hostname as a folder.
+    pub async fn set_group_downloads_by_site(&self, enabled: bool, updated_at: i64) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('group_downloads_by_site', :value, :updated)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value, updated_at = excluded.updated_at",
+                    named_params! {
+                        ":value": if enabled { "true" } else { "false" },
+                        ":updated": updated_at,
+                    },
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join site folder preference write")??;
+        Ok(())
+    }
+
     /// Loads the saved destination, creating it from `fallback` for older installations.
     /// Queue rows created before destination snapshots existed are assigned this initial path.
     pub async fn get_or_initialize_download_directory(&self, fallback: String) -> Result<String> {
@@ -152,17 +188,59 @@ impl Store {
                 let video_quality = setting_value(connection, "new_download_video_quality")?;
                 let speed_limit =
                     setting_value(connection, "new_download_speed_limit_bytes_per_second")?;
-                Ok(DownloadPresets::from_database_values(
+                let mut presets = DownloadPresets::from_database_values(
                     mode.as_deref(),
                     audio_format.as_deref(),
                     audio_quality.as_deref(),
                     video_quality.as_deref(),
                     speed_limit.as_deref(),
-                ))
+                );
+                presets.collision_policy = setting_value(connection, "download_collision_policy")?
+                    .as_deref()
+                    .and_then(FileCollisionPolicy::from_database_value)
+                    .unwrap_or_default();
+                Ok(presets)
             })
         })
         .await
         .context("join preset read")?
+    }
+
+    pub async fn load_collision_policy(&self) -> Result<FileCollisionPolicy> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                Ok(setting_value(connection, "download_collision_policy")?
+                    .as_deref()
+                    .and_then(FileCollisionPolicy::from_database_value)
+                    .unwrap_or_default())
+            })
+        })
+        .await
+        .context("join collision policy read")?
+    }
+
+    pub async fn set_collision_policy(
+        &self,
+        policy: FileCollisionPolicy,
+        updated_at: i64,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('download_collision_policy', :value, :updated)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
+                    named_params! { ":value": policy.as_database_value(), ":updated": updated_at },
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join collision policy write")?
     }
 
     /// Loads user-named New Download presets from one SQLite setting.
@@ -708,7 +786,8 @@ impl Store {
                         ('new_download_audio_format', :audio_format, :updated),
                         ('new_download_audio_quality', :audio_quality, :updated),
                         ('new_download_video_quality', :video_quality, :updated),
-                        ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated)
+                        ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated),
+                        ('download_collision_policy', :collision_policy, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
                      WHERE app_settings.updated_at <= excluded.updated_at",
@@ -718,6 +797,7 @@ impl Store {
                         ":audio_quality": audio_quality,
                         ":video_quality": video_quality,
                         ":speed_limit": speed_limit,
+                        ":collision_policy": presets.collision_policy.as_database_value(),
                         ":updated": updated_at,
                     },
                 )?;

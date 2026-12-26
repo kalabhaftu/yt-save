@@ -22,7 +22,9 @@ use uuid::Uuid;
 const AUTOMATIC_FORMAT_CHOICE: &str = "Automatic (quality preset)";
 
 mod clipboard_popup;
+mod backup;
 mod library;
+mod organization;
 #[cfg(windows)]
 mod cookie_login;
 mod tray;
@@ -30,6 +32,7 @@ use library::{
     LibraryCacheEntry, LibraryCacheSignature, library_cache_signature_for,
     library_row_views_from_cache, request_library_scan,
 };
+use organization::{ensure_organized_directory_exists, organized_download_directory};
 #[cfg(test)]
 use library::scan_library_entries;
 use tray::{ShutdownState, cancel_staged_update_helper};
@@ -47,7 +50,7 @@ use crate::{
     },
     history::download_history_csv,
     model::{
-        DownloadMode, DownloadPresets, DownloadRecord, MediaFormatOption, MediaMetadata,
+        DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy, MediaFormatOption, MediaMetadata,
         NamedDownloadPreset, PlaylistEntry, PlaylistMediaEntry, SubtitleFormat, download_speed_limit_label,
         format_bytes, format_duration, format_is_available, is_safe_format_id,
         normalize_filename_template,
@@ -462,6 +465,7 @@ fn playlist_subscription_auto_queue_items(
             record.source = source.to_owned();
             record.playlist_group_id = Some(group_id.clone());
             record.playlist_group_title = Some(playlist_title.to_owned());
+            record.collision_policy = presets.collision_policy;
             record.download_mode = presets.mode;
             record.audio_format = presets.audio_format;
             record.audio_quality = presets.audio_quality;
@@ -805,10 +809,13 @@ async fn perform_playlist_subscription_check(
             let configured_directory =
                 store.get_or_initialize_download_directory(fallback_directory).await?;
             let organize_media_folders = store.load_organize_media_folders().await?;
+            let group_downloads_by_site = store.load_group_downloads_by_site().await?;
             let configured_directory = organized_download_directory(
                 Path::new(&configured_directory),
                 presets.mode,
                 organize_media_folders,
+                group_downloads_by_site,
+                &subscription.url,
             )
             .to_string_lossy()
             .into_owned();
@@ -1031,7 +1038,13 @@ pub fn run() -> Result<()> {
     }
     std::fs::create_dir_all(&paths.downloads)
         .with_context(|| format!("create download directory {}", paths.downloads.display()))?;
-    let store = Store::open(paths.database.clone())?;
+    let (store, mut startup_restore_notice) = Store::open_with_pending_restore(
+        paths.database.clone(),
+        paths.data_local.join("restore"),
+    )?;
+    if let Some(notice) = startup_restore_notice.as_deref() {
+        info!(notice = %notice, "database restore startup status");
+    }
     let mut dependencies = DependencyPaths::discover()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1056,11 +1069,15 @@ pub fn run() -> Result<()> {
     let download_directory = match validate_download_directory(Path::new(&configured_directory)) {
         Ok(directory) => directory,
         Err(error) => {
-            error!(%error, "saved download destination is unavailable; restoring the default folder");
-            runtime.block_on(store.set_default_download_directory(
-                fallback_directory.to_string_lossy().into_owned(),
-                now(),
-            ))?;
+            error!(%error, "saved download destination is unavailable; using fallback folder for this session");
+            let folder_notice = format!(
+                "The saved download directory is unavailable ({error}); Yt Save will use {} for this session and keep the saved path unchanged.",
+                fallback_directory.display()
+            );
+            startup_restore_notice = Some(match startup_restore_notice.take() {
+                Some(restore_notice) => format!("{restore_notice} {folder_notice}"),
+                None => folder_notice,
+            });
             fallback_directory
         }
     };
@@ -1070,6 +1087,7 @@ pub fn run() -> Result<()> {
     let download_presets = runtime.block_on(store.load_download_presets())?;
     let filename_template = runtime.block_on(store.load_filename_template())?;
     let organize_media_folders = runtime.block_on(store.load_organize_media_folders())?;
+    let group_downloads_by_site = runtime.block_on(store.load_group_downloads_by_site())?;
     let current_download_presets = Arc::new(Mutex::new(download_presets));
     let current_filename_template = Arc::new(Mutex::new(filename_template.clone()));
     let saved_download_presets = runtime
@@ -1109,12 +1127,20 @@ pub fn run() -> Result<()> {
     #[cfg(not(windows))]
     let popup = ClipboardPopup::new().context("create clipboard popup")?;
     window.set_product_name(env!("YT_SAVE_PRODUCT_NAME").into());
+    window.set_database_restore_pending(
+        paths.data_local.join("restore").join("pending.sqlite3").is_file(),
+    );
+    if let Some(notice) = startup_restore_notice {
+        window.set_status_message(notice.into());
+    }
     window.set_cookie_support_enabled(cookie_support_enabled);
     window.set_cookie_support_status(cookie_support_status.into());
     window.set_app_version(env!("YT_SAVE_PRODUCT_VERSION").into());
     window.set_download_directory(download_directory_text.into());
     window.set_filename_template(filename_template.into());
+    window.set_collision_policy(collision_policy_label(download_presets.collision_policy).into());
     window.set_organize_media_folders(organize_media_folders);
+    window.set_group_downloads_by_site(group_downloads_by_site);
     window.set_audio_only(download_presets.mode == DownloadMode::AudioOnly);
     window.set_video_only(download_presets.mode == DownloadMode::VideoOnly);
     window.set_subtitle_only(download_presets.mode == DownloadMode::SubtitlesOnly);
@@ -3176,6 +3202,7 @@ pub fn run() -> Result<()> {
     let queue_subscription_handle = handle.clone();
     let queue_subscription_wake = queue_wake.clone();
     let queue_subscription_filename_template = current_filename_template.clone();
+    let queue_subscription_presets = current_download_presets.clone();
     let queue_subscription_dispatch_gate = update_dispatch_gate.clone();
     let queue_subscription_shutdown = shutdown_started.clone();
     window.on_playlist_subscription_queue_selected_requested(move || {
@@ -3225,6 +3252,7 @@ pub fn run() -> Result<()> {
             speed_limit_label,
             directory,
             organize_media_folders,
+            group_downloads_by_site,
             scheduled,
             local_time,
             schedule_repeat_label,
@@ -3240,6 +3268,7 @@ pub fn run() -> Result<()> {
             window.get_download_speed_limit().to_string(),
             window.get_download_directory().to_string(),
             window.get_organize_media_folders(),
+            window.get_group_downloads_by_site(),
             window.get_schedule_download(),
             window.get_schedule_local_time().to_string(),
             window.get_schedule_repeat().to_string(),
@@ -3272,6 +3301,7 @@ pub fn run() -> Result<()> {
             &video_quality,
         )
         .with_download_speed_limit_label(&speed_limit_label);
+        presets.collision_policy = queue_subscription_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
         if metadata_only {
             presets.mode = DownloadMode::MetadataOnly;
         } else if thumbnail_only {
@@ -3288,12 +3318,15 @@ pub fn run() -> Result<()> {
         handle.spawn(async move {
             let playlist_title = subscription.title.clone();
             let subscription_id = subscription.id.clone();
+            let subscription_url = subscription.url.clone();
             let organization_mode = presets.mode;
             let destination = match tokio::task::spawn_blocking(move || {
                 let directory = organized_download_directory(
                     Path::new(&directory),
                     organization_mode,
                     organize_media_folders,
+                    group_downloads_by_site,
+                    &subscription_url,
                 );
                 create_playlist_subscription_directory(
                     Path::new(&directory),
@@ -3330,7 +3363,8 @@ pub fn run() -> Result<()> {
                     record.source = subscription.source.clone();
                     record.playlist_group_id = Some(group_id.clone());
                     record.playlist_group_title = Some(subscription.title.clone());
-                    record.download_mode = presets.mode;
+                    record.collision_policy = presets.collision_policy;
+            record.download_mode = presets.mode;
                     record.audio_format = presets.audio_format;
                     record.audio_quality = presets.audio_quality;
                     record.video_quality = presets.video_quality;
@@ -3415,6 +3449,7 @@ pub fn run() -> Result<()> {
     ));
 
     let enqueue_filename_template = current_filename_template.clone();
+    let enqueue_presets = current_download_presets.clone();
     window.on_enqueue_requested(move |submitted_url| {
         if enqueue_shutdown_started.load(Ordering::Acquire) {
             let _ =
@@ -3447,7 +3482,7 @@ pub fn run() -> Result<()> {
             (selected_exact_format, format_choice_mode, format_choice_source_url),
             selected_quality,
             selected_video_quality,
-            (selected_speed_limit, selected_directory, organize_media_folders),
+            (selected_speed_limit, selected_directory, organize_media_folders, group_downloads_by_site),
             (schedule_enabled, schedule_local_time, schedule_repeat_label),
         ) = {
             let Some(window) = enqueue_window.upgrade() else {
@@ -3474,6 +3509,7 @@ pub fn run() -> Result<()> {
                     window.get_download_speed_limit().to_string(),
                     window.get_download_directory().to_string(),
                     window.get_organize_media_folders(),
+                    window.get_group_downloads_by_site(),
                 ),
                 (
                     window.get_schedule_download(),
@@ -3528,6 +3564,7 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
+        download_presets.collision_policy = enqueue_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
         } else if metadata_only {
@@ -3535,6 +3572,7 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        record.collision_policy = download_presets.collision_policy;
         record.download_mode = download_presets.mode;
         let selected_format_id = match selected_format_id_from_ui(
             &selected_exact_format,
@@ -3634,8 +3672,19 @@ pub fn run() -> Result<()> {
                 }
             }
 
+            let url_for_directory = record.url.clone();
+            let mode_for_directory = record.download_mode;
             let destination = match tokio::task::spawn_blocking(move || {
-                validate_download_directory(Path::new(&selected_directory))
+                let root = validate_download_directory(Path::new(&selected_directory))?;
+                let directory = organized_download_directory(
+                    &root,
+                    mode_for_directory,
+                    organize_media_folders,
+                    group_downloads_by_site,
+                    &url_for_directory,
+                );
+                ensure_organized_directory_exists(&directory)?;
+                validate_download_directory(&directory)
             })
             .await
             {
@@ -3653,13 +3702,7 @@ pub fn run() -> Result<()> {
                     return;
                 }
             };
-            record.download_directory = organized_download_directory(
-                &destination,
-                record.download_mode,
-                organize_media_folders,
-            )
-            .to_string_lossy()
-            .into_owned();
+            record.download_directory = destination.to_string_lossy().into_owned();
             record.schedule_repeat_interval_seconds = schedule_repeat_interval_seconds;
             let _dispatch_guard = dispatch_gate.lock().await;
             if shutdown.load(Ordering::Acquire) {
@@ -3701,6 +3744,7 @@ pub fn run() -> Result<()> {
     let batch_handle = handle.clone();
     let batch_window = window.as_weak();
     let batch_filename_template = current_filename_template.clone();
+    let batch_presets = current_download_presets.clone();
     let batch_in_progress = Arc::new(AtomicBool::new(false));
     let batch_in_progress_handler = batch_in_progress.clone();
     window.on_enqueue_batch_requested(move |submitted_urls| {
@@ -3733,6 +3777,7 @@ pub fn run() -> Result<()> {
             selected_speed_limit,
             selected_directory,
             organize_media_folders,
+            group_downloads_by_site,
             schedule_enabled,
             schedule_local_time,
             schedule_repeat_label,
@@ -3752,6 +3797,7 @@ pub fn run() -> Result<()> {
                 window.get_download_speed_limit().to_string(),
                 window.get_download_directory().to_string(),
                 window.get_organize_media_folders(),
+                window.get_group_downloads_by_site(),
                 window.get_schedule_download(),
                 window.get_schedule_local_time().to_string(),
                 window.get_schedule_repeat().to_string(),
@@ -3797,6 +3843,7 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
+        download_presets.collision_policy = batch_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
         } else if metadata_only {
@@ -3859,6 +3906,7 @@ pub fn run() -> Result<()> {
                 scheduled_at,
                 schedule_repeat_interval_seconds,
                 organize_media_folders,
+                group_downloads_by_site,
                 download_directory: destination.to_string_lossy().into_owned(),
                 filename_template,
             };
@@ -3929,6 +3977,33 @@ pub fn run() -> Result<()> {
                     scheduled_at,
                 )));
                 return;
+            }
+            let output_directories = records
+                .iter()
+                .map(|record| PathBuf::from(&record.download_directory))
+                .collect::<HashSet<_>>();
+            match tokio::task::spawn_blocking(move || {
+                for directory in output_directories {
+                    ensure_organized_directory_exists(&directory)?;
+                    validate_download_directory(&directory)?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not prepare the grouped save folders: {error}"
+                    )));
+                    return;
+                }
+                Err(error) => {
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not prepare the grouped save folders: {error}"
+                    )));
+                    return;
+                }
             }
             let queued_count = records.len();
             let _dispatch_guard = dispatch_gate.lock().await;
@@ -4122,6 +4197,7 @@ pub fn run() -> Result<()> {
     let selected_shutdown_started = shutdown_started.clone();
     let selected_dispatch_gate = update_dispatch_gate.clone();
     let selected_filename_template_state = current_filename_template.clone();
+    let selected_presets = current_download_presets.clone();
     window.on_enqueue_selected_playlist_entries_requested(move || {
         if selected_shutdown_started.load(Ordering::Acquire) {
             let _ = selected_queue_events
@@ -4172,6 +4248,7 @@ pub fn run() -> Result<()> {
             selected_speed_limit,
             selected_directory,
             organize_media_folders,
+            group_downloads_by_site,
             schedule_enabled,
             schedule_local_time,
             schedule_repeat_label,
@@ -4190,6 +4267,7 @@ pub fn run() -> Result<()> {
                 window.get_download_speed_limit().to_string(),
                 window.get_download_directory().to_string(),
                 window.get_organize_media_folders(),
+                window.get_group_downloads_by_site(),
                 window.get_schedule_download(),
                 window.get_schedule_local_time().to_string(),
                 window.get_schedule_repeat().to_string(),
@@ -4216,6 +4294,7 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
+        download_presets.collision_policy = selected_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
         if metadata_only {
             download_presets.mode = DownloadMode::MetadataOnly;
         } else if thumbnail_only {
@@ -4241,8 +4320,18 @@ pub fn run() -> Result<()> {
         let dispatch_gate = selected_dispatch_gate.clone();
         let shutdown = selected_shutdown_started.clone();
         selected_queue_handle.spawn(async move {
+            let playlist_url_for_directory = selection.source_url.clone();
             let destination = match tokio::task::spawn_blocking(move || {
-                validate_download_directory(Path::new(&selected_directory))
+                let root = validate_download_directory(Path::new(&selected_directory))?;
+                let directory = organized_download_directory(
+                    &root,
+                    download_presets.mode,
+                    organize_media_folders,
+                    group_downloads_by_site,
+                    &playlist_url_for_directory,
+                );
+                ensure_organized_directory_exists(&directory)?;
+                validate_download_directory(&directory)
             })
             .await
             {
@@ -4260,13 +4349,7 @@ pub fn run() -> Result<()> {
                     return;
                 }
             };
-            let destination = organized_download_directory(
-                &destination,
-                download_presets.mode,
-                organize_media_folders,
-            )
-            .to_string_lossy()
-            .into_owned();
+            let destination = destination.to_string_lossy().into_owned();
             let playlist_group_id = Uuid::new_v4().to_string();
             let playlist_group_title = selection.title.clone();
             let mut records = Vec::with_capacity(selected_entries.len());
@@ -4281,7 +4364,8 @@ pub fn run() -> Result<()> {
                 record.playlist_index = Some(playlist_index);
                 record.playlist_group_id = Some(playlist_group_id.clone());
                 record.playlist_group_title = Some(playlist_group_title.clone());
-                record.download_mode = download_presets.mode;
+                record.collision_policy = download_presets.collision_policy;
+        record.download_mode = download_presets.mode;
                 record.audio_format = download_presets.audio_format;
                 record.audio_quality = download_presets.audio_quality;
                 record.video_quality = download_presets.video_quality;
@@ -4635,6 +4719,40 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let collision_generation = presets_generation.clone();
+    let collision_write_lock = presets_write_lock.clone();
+    let collision_state = presets_state.clone();
+    let collision_store = presets_store.clone();
+    let collision_events = presets_events.clone();
+    let collision_handle = presets_handle.clone();
+    window.on_collision_policy_changed(move |value| {
+        let Some(policy) = collision_policy_from_label(value.as_str()) else { return; };
+        let current = match collision_state.lock() {
+            Ok(mut current) => {
+                current.collision_policy = policy;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
+        };
+        let generation_state = collision_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let write_lock = collision_write_lock.clone();
+        let store = collision_store.clone();
+        let events = collision_events.clone();
+        collision_handle.spawn(async move {
+            let _guard = write_lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation { return; }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save file collision policy");
+                let _ = events.send(UiEvent::Status(format!(
+                    "The file policy is active for this session but could not be saved: {error}"
+                )));
+            }
+        });
+    });
     window.on_download_presets_changed(
         move |audio_only, video_only, subtitle_only, metadata_only, thumbnail_only, audio_format, audio_quality, video_quality, speed_limit| {
             if preset_apply_guard.load(Ordering::Acquire) {
@@ -4656,7 +4774,10 @@ pub fn run() -> Result<()> {
                 presets.mode = DownloadMode::ThumbnailOnly;
             }
             match presets_state.lock() {
-                Ok(mut current) => *current = presets,
+                Ok(mut current) => {
+                    presets.collision_policy = current.collision_policy;
+                    *current = presets;
+                }
                 Err(_) => {
                     error!("current New Download choices are unavailable");
                     return;
@@ -4766,6 +4887,31 @@ pub fn run() -> Result<()> {
                 error!(%error, "save media-type organization rule");
                 let _ = events.send(UiEvent::Status(format!(
                     "This folder rule is active for the session but could not be saved: {error}"
+                )));
+            }
+        });
+    });
+
+    let site_organization_store = store.clone();
+    let site_organization_events = events_tx.clone();
+    let site_organization_handle = handle.clone();
+    let site_organization_generation = Arc::new(AtomicU64::new(0));
+    let site_organization_write_lock = Arc::new(AsyncMutex::new(()));
+    window.on_group_downloads_by_site_changed(move |enabled| {
+        let generation_state = site_organization_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let write_lock = site_organization_write_lock.clone();
+        let store = site_organization_store.clone();
+        let events = site_organization_events.clone();
+        site_organization_handle.spawn(async move {
+            let _write_guard = write_lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_group_downloads_by_site(enabled, now()).await {
+                error!(%error, "save site folder organization rule");
+                let _ = events.send(UiEvent::Status(format!(
+                    "This site folder rule is active for the session but could not be saved: {error}"
                 )));
             }
         });
@@ -4912,6 +5058,7 @@ pub fn run() -> Result<()> {
                     window.set_thumbnail_only(
                         model_values.presets.mode == DownloadMode::ThumbnailOnly,
                     );
+                    window.set_collision_policy(collision_policy_label(model_values.presets.collision_policy).into());
                     window.set_audio_format(model_values.presets.audio_format.as_database_value().into());
                     window.set_audio_quality(model_values.presets.audio_quality.as_database_value().into());
                     window.set_video_quality(model_values.presets.video_quality.label().into());
@@ -5413,6 +5560,14 @@ pub fn run() -> Result<()> {
             }
         });
     });
+
+    backup::wire(
+        &window,
+        store.clone(),
+        paths.data_local.join("restore"),
+        handle.clone(),
+        events_tx.clone(),
+    );
 
     let export_store = store.clone();
     let export_events = events_tx.clone();
@@ -6389,6 +6544,7 @@ async fn run_download_job(
                     .with_concurrent_fragments(concurrent_fragments)
                     .with_download_speed_limit(active.download_speed_limit_bytes_per_second)
                     .with_filename_template(active.filename_template.clone())
+                    .with_collision_policy(active.collision_policy, &active.id)
                     .with_subtitle_options(
                         active.subtitle_languages.clone(),
                         active.subtitle_format,
@@ -6759,6 +6915,7 @@ struct BatchDownloadSettings {
     scheduled_at: Option<i64>,
     schedule_repeat_interval_seconds: Option<i64>,
     organize_media_folders: bool,
+    group_downloads_by_site: bool,
     download_directory: String,
     filename_template: String,
 }
@@ -6773,6 +6930,7 @@ fn queued_batch_record(
     let mut record = DownloadRecord::queued(Uuid::new_v4().to_string(), url, created_at);
     record.title = title;
     record.source = source;
+    record.collision_policy = settings.presets.collision_policy;
     record.download_mode = settings.presets.mode;
     record.audio_format = settings.presets.audio_format;
     record.audio_quality = settings.presets.audio_quality;
@@ -6789,6 +6947,8 @@ fn queued_batch_record(
         Path::new(&settings.download_directory),
         settings.presets.mode,
         settings.organize_media_folders,
+        settings.group_downloads_by_site,
+        &record.url,
     )
     .to_string_lossy()
     .into_owned();
@@ -7152,6 +7312,23 @@ fn selected_format_id_from_ui(
     Ok(Some(format_id.to_owned()))
 }
 
+fn collision_policy_label(policy: FileCollisionPolicy) -> &'static str {
+    match policy {
+        FileCollisionPolicy::Preserve => "Preserve",
+        FileCollisionPolicy::Replace => "Replace",
+        FileCollisionPolicy::SeparateCopy => "Separate copy",
+    }
+}
+
+fn collision_policy_from_label(label: &str) -> Option<FileCollisionPolicy> {
+    match label {
+        "Preserve" => Some(FileCollisionPolicy::Preserve),
+        "Replace" => Some(FileCollisionPolicy::Replace),
+        "Separate copy" => Some(FileCollisionPolicy::SeparateCopy),
+        _ => None,
+    }
+}
+
 fn saved_download_preset_model(presets: &[NamedDownloadPreset]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
         presets
@@ -7209,6 +7386,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.download_speed_limit_bytes_per_second =
         completed.download_speed_limit_bytes_per_second;
     next.filename_template = completed.filename_template.clone();
+    next.collision_policy = completed.collision_policy;
     next.download_directory = completed.download_directory.clone();
     next.title = completed.title.clone();
     next.source = completed.source.clone();
@@ -7327,23 +7505,6 @@ fn validate_download_directory(path: &Path) -> Result<PathBuf> {
     std::fs::canonicalize(path).with_context(|| format!("resolve save folder {}", path.display()))
 }
 
-fn organized_download_directory(
-    directory: &Path,
-    mode: DownloadMode,
-    separate_media_types: bool,
-) -> PathBuf {
-    if !separate_media_types {
-        return directory.to_path_buf();
-    }
-    match mode {
-        DownloadMode::AudioOnly => directory.join("Music"),
-        DownloadMode::Video | DownloadMode::VideoOnly => directory.join("Videos"),
-        DownloadMode::SubtitlesOnly | DownloadMode::MetadataOnly | DownloadMode::ThumbnailOnly => {
-            directory.to_path_buf()
-        }
-    }
-}
-
 fn playlist_folder_component(title: &str, subscription_id: &str) -> String {
     let mut component = title
         .chars()
@@ -7387,6 +7548,8 @@ fn create_playlist_subscription_directory(
     playlist_title: &str,
     subscription_id: &str,
 ) -> Result<PathBuf> {
+    std::fs::create_dir_all(root)
+        .with_context(|| format!("create playlist root folder {}", root.display()))?;
     let root = validate_download_directory(root)?;
     let destination = root.join(playlist_folder_component(playlist_title, subscription_id));
     std::fs::create_dir_all(&destination)

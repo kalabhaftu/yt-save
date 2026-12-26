@@ -21,7 +21,7 @@ use crate::{
     cookie_auth::{CookieLease, CookieStore},
     dependencies::DependencyPaths,
     model::{
-        AudioFormat, AudioQuality, DownloadMode, MediaMetadata, SubtitleFormat, VideoQuality,
+        AudioFormat, AudioQuality, DownloadMode, FileCollisionPolicy, MediaMetadata, SubtitleFormat, VideoQuality,
         download_speed_limit_argument, is_safe_format_id, normalize_download_speed_limit,
         normalize_subtitle_languages, yt_dlp_output_template, DEFAULT_FILENAME_TEMPLATE,
     },
@@ -66,6 +66,8 @@ pub(crate) struct DownloadOptions {
     output_directory: Option<PathBuf>,
     selected_format_id: Option<String>,
     filename_template: String,
+    collision_policy: FileCollisionPolicy,
+    collision_job_id: String,
 }
 
 impl Default for DownloadOptions {
@@ -83,6 +85,8 @@ impl Default for DownloadOptions {
             output_directory: None,
             selected_format_id: None,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            collision_policy: FileCollisionPolicy::default(),
+            collision_job_id: String::new(),
         }
     }
 }
@@ -106,11 +110,19 @@ impl DownloadOptions {
             output_directory: None,
             selected_format_id: None,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            collision_policy: FileCollisionPolicy::default(),
+            collision_job_id: String::new(),
         }
     }
 
     pub(crate) fn with_filename_template(mut self, filename_template: String) -> Self {
         self.filename_template = filename_template;
+        self
+    }
+
+    pub(crate) fn with_collision_policy(mut self, policy: FileCollisionPolicy, job_id: &str) -> Self {
+        self.collision_policy = policy;
+        self.collision_job_id = job_id.to_owned();
         self
     }
 
@@ -749,13 +761,19 @@ impl DownloadEngine {
                 bail!("Exact media formats cannot be selected for sidecar-only downloads.");
             }
         }
-        let output_template =
+        let mut output_template =
             yt_dlp_output_template(&options.filename_template).map_err(anyhow::Error::msg)?;
+        if options.collision_policy == FileCollisionPolicy::SeparateCopy {
+            let id = uuid::Uuid::parse_str(&options.collision_job_id)
+                .context("separate-copy downloads require a valid job UUID")?;
+            let extension = ".%(ext)s";
+            let stem = output_template.strip_suffix(extension)
+                .context("output template is missing its extension")?;
+            output_template = format!("{stem} [{id}]{extension}");
+        }
         let mut command = self.base_command();
         command
             .arg("--no-warnings")
-            .arg("--continue")
-            .arg("--no-overwrites")
             .arg("--newline")
             .arg("--concurrent-fragments")
             .arg(options.concurrent_fragments.to_string())
@@ -769,6 +787,14 @@ impl DownloadEngine {
             .arg(format!("home:{}", output_directory.display()))
             .arg("--output")
             .arg(output_template);
+        match options.collision_policy {
+            FileCollisionPolicy::Preserve | FileCollisionPolicy::SeparateCopy => {
+                command.arg("--continue").arg("--no-overwrites");
+            }
+            FileCollisionPolicy::Replace => {
+                command.arg("--force-overwrites").arg("--no-continue");
+            }
+        }
         if let Some(rate) =
             download_speed_limit_argument(options.download_speed_limit_bytes_per_second)
         {
@@ -1230,22 +1256,30 @@ fn is_recognized_image_header(header: &[u8]) -> bool {
         || header.windows(4).any(|window| window == b"<svg")
 }
 
-fn url_host(value: &str) -> &str {
-    // URLs are validated by the app before reaching the engine. If a caller bypasses
-    // that layer, avoid logging the raw URL or its query parameters.
-    value
-        .split_once("://")
-        .and_then(|(_, remainder)| remainder.split('/').next())
-        .and_then(|authority| authority.rsplit('@').next())
-        .and_then(|authority| authority.split(':').next())
+fn url_host(value: &str) -> String {
+    // Parse the URL instead of slicing its authority. A valid URL may put a query
+    // or fragment directly after the host without a slash; string slicing could
+    // then leak signed URL parameters into debug logs.
+    url::Url::parse(value)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
         .filter(|host| !host.is_empty())
-        .unwrap_or("unknown")
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::dependencies::DependencyPaths;
+
+    #[test]
+    fn logged_url_host_excludes_credentials_ports_queries_and_fragments() {
+        assert_eq!(
+            url_host("https://user:password@media.example.test:8443?token=secret#fragment"),
+            "media.example.test"
+        );
+        assert_eq!(url_host("not a URL with secret=private"), "unknown");
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -1613,6 +1647,27 @@ mod tests {
             custom_arguments.get(custom_output_flag + 1).map(String::as_str),
             Some("%(playlist_title|.)s/%(uploader)s - %(title)s [%(id)s].%(ext)s")
         );
+
+        let job_id = "e47d5fb0-1521-4ed7-ae9c-14abdf93db11";
+        for policy in [FileCollisionPolicy::Preserve, FileCollisionPolicy::Replace, FileCollisionPolicy::SeparateCopy] {
+            let args = engine.download_command(
+                "https://example.test/watch/123", None,
+                DownloadOptions::default().with_collision_policy(policy, job_id),
+            ).unwrap().as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+            let output = &args[args.iter().position(|arg| arg == "--output").unwrap() + 1];
+            if policy == FileCollisionPolicy::Replace {
+                assert!(args.iter().any(|arg| arg == "--force-overwrites"));
+                assert!(args.iter().any(|arg| arg == "--no-continue"));
+            } else {
+                assert!(args.iter().any(|arg| arg == "--no-overwrites"));
+                assert!(args.iter().any(|arg| arg == "--continue"));
+            }
+            assert_eq!(output.contains(job_id), policy == FileCollisionPolicy::SeparateCopy);
+        }
+        assert!(engine.download_command(
+            "https://example.test/watch/123", None,
+            DownloadOptions::default().with_collision_policy(FileCollisionPolicy::SeparateCopy, "invalid"),
+        ).is_err());
 
         let invalid_template = engine.download_command(
             "https://example.test/watch/123",

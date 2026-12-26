@@ -116,12 +116,17 @@ export component MainWindow inherits Window {
     in-out property <string> schedule-local-time: "";
     in-out property <string> schedule-repeat: "Once";
     in-out property <bool> organize-media-folders: true;
+    in-out property <bool> group-downloads-by-site: false;
     in-out property <string> audio-format: "original";
     in-out property <string> audio-quality: "best";
     in-out property <string> video-quality: "Best";
     in-out property <string> download-directory: "";
     in-out property <string> filename-template: "{title} [{id}]";
+    in-out property <string> collision-policy: "Preserve";
     in-out property <string> status-message: "Paste a media URL to get started.";
+    in-out property <bool> database-backup-in-progress: false;
+    in-out property <bool> database-restore-pending: false;
+    in-out property <bool> confirm-database-restore: false;
     in-out property <string> queue-summary: "No pending work";
     in property <bool> can-pause-all: false;
     in property <bool> can-resume-all: false;
@@ -225,7 +230,9 @@ export component MainWindow inherits Window {
     callback open-download-folder();
     callback open-application-logs();
     callback media-organization-changed(bool);
+    callback group-downloads-by-site-changed(bool);
     callback filename-template-save-requested(string);
+    callback collision-policy-changed(string);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -233,6 +240,9 @@ export component MainWindow inherits Window {
     callback cancel-all-requested();
     callback retry-all-failed-requested();
     callback export-history-requested();
+    callback export-database-backup-requested();
+    callback stage-database-restore-requested();
+    callback cancel-pending-database-restore-requested();
     callback history-search-requested(string);
     callback library-search-requested(string);
     callback library-filter-requested(string);
@@ -1038,7 +1048,7 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        height: 562px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
+                        height: 688px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
                         background: #151925;
                         border-width: 1px;
                         border-color: #2a3043;
@@ -1349,9 +1359,32 @@ export component MainWindow inherits Window {
                                 Rectangle { horizontal-stretch: 1; }
                             }
                             HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text { text: "Site folders"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                ActionButton {
+                                    label: root.group-downloads-by-site ? "Group by site: On" : "Group by site: Off";
+                                    primary: root.group-downloads-by-site;
+                                    button-height: 28px;
+                                    button-min-width: 132px;
+                                    clicked => {
+                                        root.group-downloads-by-site = !root.group-downloads-by-site;
+                                        root.group-downloads-by-site-changed(root.group-downloads-by-site);
+                                    }
+                                }
+                                Text {
+                                    text: "Uses the normalized URL hostname for new queue items; existing jobs and files stay in place.";
+                                    color: #727b92;
+                                    font-size: 10px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                            }
+                            HorizontalLayout {
                                 height: 34px;
                                 spacing: 8px;
-                                Text { text: "Filename"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                Text { text: "Output pattern"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
                                 Rectangle {
                                     border-radius: 7px;
                                     background: #0e111a;
@@ -1379,11 +1412,109 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text {
-                                text: "Variables: {title}, {creator}, {channel}, {playlist}, {playlist_index}, {upload_date}, {year}, {id}, {resolution}, {ext}. Extension is automatic unless {ext} is included.";
+                                text: "Variables: {title}, {creator}, {channel}, {playlist}, {playlist_index}, {upload_date}, {year}, {id}, {resolution}, {ext}. Use / for safe subfolders; extension is automatic unless {ext} is included.";
                                 color: #727b92;
                                 font-size: 9px;
                                 height: 12px;
                                 overflow: elide;
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
+                                Text { text: "Existing files"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                Text {
+                                    text: "Applies to new downloads. Replace allows overwriting files at the output path.";
+                                    color: #727b92;
+                                    font-size: 10px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                ComboBox {
+                                    width: 150px;
+                                    model: ["Preserve", "Replace", "Separate copy"];
+                                    current-value: root.collision-policy;
+                                    selected(value) => {
+                                        root.collision-policy = value;
+                                        root.collision-policy-changed(value);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
+                                Text {
+                                    text: "Backup";
+                                    color: #a9b0c4;
+                                    font-size: 11px;
+                                    width: 92px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: "SQLite settings, queue, history, and subscriptions are included. Site sign-in cookies are excluded; existing files are never overwritten.";
+                                    color: #727b92;
+                                    font-size: 10px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                ActionButton {
+                                    label: root.database-backup-in-progress ? "Saving…" : "Export database backup";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 156px;
+                                    clicked => { root.export-database-backup-requested(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
+                                Text {
+                                    text: "Restore";
+                                    color: #a9b0c4;
+                                    font-size: 11px;
+                                    width: 92px;
+                                    vertical-alignment: center;
+                                }
+                                Text {
+                                    text: root.confirm-database-restore
+                                        ? "Queue, settings, history, and subscriptions will be replaced next start. A rollback is kept; cookies are excluded and saved paths stay as saved."
+                                        : "Choose an app backup to restore on next start. Saved download paths stay as saved; sign-in cookies are excluded.";
+                                    color: root.confirm-database-restore ? #dfb86f : #727b92;
+                                    font-size: 10px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                if root.confirm-database-restore : ActionButton {
+                                    label: root.database-backup-in-progress ? "Staging…" : "Choose backup…";
+                                    primary: true;
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 116px;
+                                    clicked => { root.stage-database-restore-requested(); }
+                                }
+                                if root.confirm-database-restore : ActionButton {
+                                    label: "Cancel";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 76px;
+                                    clicked => { root.confirm-database-restore = false; }
+                                }
+                                if !root.confirm-database-restore : ActionButton {
+                                    label: root.database-backup-in-progress ? "Working…" : "Restore backup…";
+                                    is-enabled: !root.database-backup-in-progress && !root.database-restore-pending;
+                                    button-height: 30px;
+                                    button-min-width: 132px;
+                                    clicked => { root.confirm-database-restore = true; }
+                                }
+                                if !root.confirm-database-restore : ActionButton {
+                                    label: "Cancel staged";
+                                    is-enabled: !root.database-backup-in-progress && root.database-restore-pending;
+                                    button-height: 30px;
+                                    button-min-width: 112px;
+                                    clicked => { root.cancel-pending-database-restore-requested(); }
+                                }
                             }
                             HorizontalLayout {
                                 height: 34px;

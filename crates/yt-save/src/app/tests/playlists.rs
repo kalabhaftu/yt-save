@@ -39,6 +39,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         },
     ];
     let presets = DownloadPresets {
+        collision_policy: Default::default(),
         mode: DownloadMode::AudioOnly,
         audio_format: crate::model::AudioFormat::Opus,
         audio_quality: crate::model::AudioQuality::K192,

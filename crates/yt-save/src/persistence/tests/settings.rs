@@ -1,4 +1,22 @@
 use super::super::*;
+use std::path::PathBuf;
+
+#[tokio::test]
+async fn collision_policy_settings_share_preset_storage_and_reject_stale_writes() {
+    let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(temp_dir.join("state.sqlite")).unwrap();
+    assert_eq!(store.load_collision_policy().await.unwrap(), FileCollisionPolicy::Preserve);
+    store.set_collision_policy(FileCollisionPolicy::SeparateCopy, 20).await.unwrap();
+    store.set_download_presets(DownloadPresets::default(), 10).await.unwrap();
+    assert_eq!(store.load_download_presets().await.unwrap().collision_policy, FileCollisionPolicy::SeparateCopy);
+    store.set_download_presets(
+        DownloadPresets { collision_policy: FileCollisionPolicy::Replace, ..Default::default() },
+        30,
+    ).await.unwrap();
+    assert_eq!(store.load_collision_policy().await.unwrap(), FileCollisionPolicy::Replace);
+    drop(store);
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
 
 #[tokio::test]
 async fn max_concurrent_downloads_defaults_bounds_and_persists() {
@@ -275,6 +293,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let store = Store::open(db_path.clone()).unwrap();
     assert_eq!(store.load_download_presets().await.unwrap(), DownloadPresets::default());
     let audio_presets = DownloadPresets {
+        collision_policy: FileCollisionPolicy::SeparateCopy,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Flac,
         audio_quality: AudioQuality::K192,
@@ -291,6 +310,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..audio_presets };
     assert_eq!(store.load_download_presets().await.unwrap(), audio_presets_with_speed);
     let presets = DownloadPresets {
+        collision_policy: FileCollisionPolicy::Replace,
         mode: DownloadMode::VideoOnly,
         audio_format: AudioFormat::Flac,
         audio_quality: AudioQuality::K192,
@@ -301,10 +321,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     drop(store);
 
     let reopened = Store::open(db_path).unwrap();
-    assert_eq!(
-        reopened.load_download_presets().await.unwrap(),
-        presets
-    );
+    assert_eq!(reopened.load_download_presets().await.unwrap(), presets);
     reopened
             .with_connection(|connection| {
                 connection.execute(
@@ -347,6 +364,24 @@ async fn filename_template_setting_validates_and_round_trips() {
 }
 
 #[tokio::test]
+async fn group_downloads_by_site_defaults_off_and_round_trips() {
+    let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let db_path = temp_dir.join("state.sqlite");
+    let store = Store::open(db_path.clone()).unwrap();
+
+    assert!(!store.load_group_downloads_by_site().await.unwrap());
+    store.set_group_downloads_by_site(true, 10).await.unwrap();
+    assert!(store.load_group_downloads_by_site().await.unwrap());
+    drop(store);
+
+    let reopened = Store::open(db_path).unwrap();
+    assert!(reopened.load_group_downloads_by_site().await.unwrap());
+    reopened.set_group_downloads_by_site(false, 11).await.unwrap();
+    assert!(!reopened.load_group_downloads_by_site().await.unwrap());
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
+
+#[tokio::test]
 async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let db_path = temp_dir.join("state.sqlite");
@@ -356,6 +391,7 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
     store.set_download_speed_limit(newer_speed_limit, 20).await.unwrap();
 
     let older_enqueue_presets = DownloadPresets {
+        collision_policy: FileCollisionPolicy::default(),
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Mp3,
         audio_quality: AudioQuality::K192,
@@ -497,6 +533,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let db_path = temp_dir.join("state.sqlite");
     let store = Store::open(db_path.clone()).unwrap();
     let job_presets = DownloadPresets {
+        collision_policy: FileCollisionPolicy::Replace,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Opus,
         audio_quality: AudioQuality::K128,
@@ -511,8 +548,10 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     job.audio_quality = job_presets.audio_quality;
     job.video_quality = job_presets.video_quality;
     job.download_speed_limit_bytes_per_second = job_presets.download_speed_limit_bytes_per_second;
+    job.collision_policy = job_presets.collision_policy;
     store.save_download(job).await.unwrap();
     let resume_presets = DownloadPresets {
+        collision_policy: FileCollisionPolicy::SeparateCopy,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::M4a,
         audio_quality: AudioQuality::K192,
@@ -531,9 +570,11 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     paused_job.video_quality = resume_presets.video_quality;
     paused_job.download_speed_limit_bytes_per_second =
         resume_presets.download_speed_limit_bytes_per_second;
+    paused_job.collision_policy = resume_presets.collision_policy;
     store.save_download(paused_job).await.unwrap();
 
     let current_form = DownloadPresets {
+        collision_policy: FileCollisionPolicy::Preserve,
         mode: DownloadMode::Video,
         audio_format: AudioFormat::Aac,
         audio_quality: AudioQuality::K320,
@@ -587,28 +628,35 @@ async fn default_destination_changes_only_future_jobs_and_job_path_survives_retr
     let selected_default =
         store.get_or_initialize_download_directory(first_default.clone()).await.unwrap();
     assert_eq!(selected_default, first_default);
+    store.set_group_downloads_by_site(true, 10).await.unwrap();
+    let grouped_snapshot = PathBuf::from(&selected_default)
+        .join("media.example")
+        .join("Music")
+        .to_string_lossy()
+        .into_owned();
 
     let mut queued = DownloadRecord::queued(
         "snapshotted-job".to_owned(),
-        "https://example.test/media".to_owned(),
+        "https://media.example/media".to_owned(),
         10,
     );
-    queued.download_directory = selected_default.clone();
+    queued.download_directory = grouped_snapshot.clone();
     store.save_download(queued.clone()).await.unwrap();
 
     let second_default = temp_dir.join("second").to_string_lossy().into_owned();
     store.set_default_download_directory(second_default.clone(), 20).await.unwrap();
+    store.set_group_downloads_by_site(false, 20).await.unwrap();
     assert_eq!(
         store.get_or_initialize_download_directory("ignored-fallback".to_owned()).await.unwrap(),
         second_default
     );
     let still_queued = store.list_downloads().await.unwrap().remove(0);
-    assert_eq!(still_queued.download_directory, first_default);
+    assert_eq!(still_queued.download_directory, grouped_snapshot);
 
     queued.status = "Failed".to_owned();
     store.save_download(queued).await.unwrap();
     let retried = store.retry_download("snapshotted-job", 30).await.unwrap().unwrap();
-    assert_eq!(retried.download_directory, first_default);
+    assert_eq!(retried.download_directory, grouped_snapshot);
     drop(store);
 
     let reopened = Store::open(db_path).unwrap();
@@ -616,7 +664,8 @@ async fn default_destination_changes_only_future_jobs_and_job_path_survives_retr
         reopened.get_or_initialize_download_directory("ignored-fallback".to_owned()).await.unwrap(),
         second_default
     );
-    assert_eq!(reopened.list_downloads().await.unwrap()[0].download_directory, first_default);
+    assert!(!reopened.load_group_downloads_by_site().await.unwrap());
+    assert_eq!(reopened.list_downloads().await.unwrap()[0].download_directory, grouped_snapshot);
     std::fs::remove_dir_all(temp_dir).unwrap();
 }
 

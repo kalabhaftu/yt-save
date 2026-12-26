@@ -400,7 +400,37 @@ impl VideoQuality {
 
 /// Defaults shown in the New download form. Per-job choices remain persisted on each queue row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileCollisionPolicy {
+    #[default]
+    Preserve,
+    Replace,
+    SeparateCopy,
+}
+
+impl FileCollisionPolicy {
+    pub fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Preserve => "preserve",
+            Self::Replace => "replace",
+            Self::SeparateCopy => "separate_copy",
+        }
+    }
+
+    pub fn from_database_value(value: &str) -> Option<Self> {
+        match value {
+            "preserve" => Some(Self::Preserve),
+            "replace" => Some(Self::Replace),
+            "separate_copy" => Some(Self::SeparateCopy),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadPresets {
+    #[serde(default)]
+    pub collision_policy: FileCollisionPolicy,
     pub mode: DownloadMode,
     pub audio_format: AudioFormat,
     pub audio_quality: AudioQuality,
@@ -424,36 +454,75 @@ pub const MAX_SAVED_DOWNLOAD_PRESETS: usize = 32;
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title} [{id}]";
 const MAX_FILENAME_TEMPLATE_CHARS: usize = 160;
 
-/// Validate the small filename-template language exposed to users. It intentionally accepts no
-/// yt-dlp syntax directly, so a template cannot inject a path or another command-line option.
+/// Validate the small output-template language exposed to users. It intentionally accepts no
+/// yt-dlp syntax directly. Path separators are allowed only between safe relative components.
 pub fn normalize_filename_template(value: &str) -> Result<String, String> {
-    let template = value.trim();
+    let template = value.trim().replace('\\', "/");
     if template.is_empty() {
-        return Err("Enter a filename template.".to_owned());
+        return Err("Enter an output template.".to_owned());
     }
     if template.chars().count() > MAX_FILENAME_TEMPLATE_CHARS {
         return Err(format!(
-            "Filename templates can contain at most {MAX_FILENAME_TEMPLATE_CHARS} characters."
+            "Output templates can contain at most {MAX_FILENAME_TEMPLATE_CHARS} characters."
         ));
     }
 
     if template.chars().any(|character| {
-        character.is_control() || matches!(character, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '%')
+        character.is_control() || matches!(character, ':' | '*' | '?' | '"' | '<' | '>' | '|' | '%')
     }) {
-        return Err("Use filename characters only; paths and yt-dlp expressions are not allowed.".to_owned());
+        return Err("Use safe relative folder and filename characters; raw yt-dlp expressions are not allowed.".to_owned());
+    }
+
+    if template.starts_with('/') || template.ends_with('/') || template.contains("//") {
+        return Err(
+            "Use relative folder names with one separator between each component.".to_owned()
+        );
+    }
+    for component in template.split('/') {
+        let trimmed = component.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            return Err("Folder and filename components cannot be empty, '.' or '..'.".to_owned());
+        }
+        if component.ends_with('.') || component.ends_with(' ') {
+            return Err(
+                "Folder and filename components cannot end with a period or space.".to_owned()
+            );
+        }
+        // Windows reserves these names even when followed by an extension.
+        let stem = component.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (stem.len() == 4
+                && (stem.starts_with("COM") || stem.starts_with("LPT"))
+                && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+        if reserved {
+            return Err("Folder and filename components cannot use Windows device names.".to_owned());
+        }
     }
 
     let mut has_variable = false;
-    let mut has_filename_stem = false;
-    let mut remaining = template;
+    let filename_component = template.rsplit('/').next().unwrap_or_default();
+    let has_filename_stem = [
+        "title",
+        "creator",
+        "channel",
+        "playlist",
+        "playlist_index",
+        "upload_date",
+        "year",
+        "id",
+        "resolution",
+    ]
+    .iter()
+    .any(|variable| filename_component.contains(&format!("{{{variable}}}")));
+    let mut remaining = template.as_str();
     while let Some(open) = remaining.find('{') {
         let literal_prefix = &remaining[..open];
         if literal_prefix.contains('}') {
-            return Err("A closing brace has no matching filename variable.".to_owned());
+            return Err("A closing brace has no matching output variable.".to_owned());
         }
         remaining = &remaining[open + 1..];
         let Some(close) = remaining.find('}') else {
-            return Err("A filename variable is missing its closing brace.".to_owned());
+            return Err("An output variable is missing its closing brace.".to_owned());
         };
         let variable = &remaining[..close];
         if !matches!(
@@ -469,17 +538,17 @@ pub fn normalize_filename_template(value: &str) -> Result<String, String> {
                 | "resolution"
                 | "ext"
         ) {
-            return Err(format!("Unsupported filename variable: {{{variable}}}."));
+            return Err(format!("Unsupported output variable: {{{variable}}}."));
         }
         if variable == "ext" {
             if !remaining[close + 1..].is_empty() {
-                return Err("The {ext} variable must be the final filename text.".to_owned());
+                return Err("The {ext} variable must be the final output text.".to_owned());
             }
             if !literal_prefix.ends_with('.') {
-                return Err("Place a period immediately before the final {ext} variable.".to_owned());
+                return Err(
+                    "Place a period immediately before the final {ext} variable.".to_owned()
+                );
             }
-        } else {
-            has_filename_stem = true;
         }
         has_variable = true;
         remaining = &remaining[close + 1..];
@@ -488,9 +557,9 @@ pub fn normalize_filename_template(value: &str) -> Result<String, String> {
         return Err("A closing brace has no matching filename variable.".to_owned());
     }
     if !has_variable || !has_filename_stem {
-        return Err("Add a filename variable other than {ext}, such as {title}.".to_owned());
+        return Err("Add an output variable other than {ext}, such as {title}.".to_owned());
     }
-    Ok(template.to_owned())
+    Ok(template)
 }
 
 /// Convert validated user placeholders to documented yt-dlp output-template fields.
@@ -502,10 +571,9 @@ pub fn yt_dlp_output_template(value: &str) -> Result<String, String> {
     while let Some(open) = remaining.find('{') {
         output.push_str(&remaining[..open]);
         let token_start = open + 1;
-        let close = remaining[token_start..]
-            .find('}')
-            .expect("normalization checks closing braces")
-            + token_start;
+        let close =
+            remaining[token_start..].find('}').expect("normalization checks closing braces")
+                + token_start;
         let variable = &remaining[token_start..close];
         let field = match variable {
             "title" => "title",
@@ -559,6 +627,7 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            collision_policy: FileCollisionPolicy::default(),
             mode: mode.and_then(DownloadMode::from_database_value).unwrap_or_default(),
             audio_format: audio_format
                 .and_then(AudioFormat::from_database_value)
@@ -583,6 +652,7 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            collision_policy: FileCollisionPolicy::default(),
             mode: if audio_only {
                 DownloadMode::AudioOnly
             } else if video_only {
@@ -943,6 +1013,7 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    pub collision_policy: FileCollisionPolicy,
     pub id: String,
     pub url: String,
     /// Persisted queue position; equal ranks are resolved by SQLite rowid.
@@ -995,6 +1066,7 @@ pub struct DownloadRecord {
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            collision_policy: FileCollisionPolicy::default(),
             id,
             url,
             queue_order: 0,
@@ -1546,14 +1618,31 @@ mod tests {
             yt_dlp_output_template(DEFAULT_FILENAME_TEMPLATE),
             Ok("%(playlist_title|.)s/%(title)s [%(id)s].%(ext)s".to_owned())
         );
+        assert_eq!(
+            yt_dlp_output_template("{creator}/{year}/{title} [{id}]"),
+            Ok("%(playlist_title|.)s/%(uploader)s/%(upload_date>%Y)s/%(title)s [%(id)s].%(ext)s"
+                .to_owned())
+        );
+        assert_eq!(
+            yt_dlp_output_template("{creator}\\{year}\\{title} [{id}]"),
+            Ok("%(playlist_title|.)s/%(uploader)s/%(upload_date>%Y)s/%(title)s [%(id)s].%(ext)s"
+                .to_owned())
+        );
     }
 
     #[test]
     fn filename_templates_reject_paths_unbalanced_braces_and_raw_expressions() {
         for invalid in [
             "",
-            "{title}/folder",
+            "{creator}/static name",
             "../{title}",
+            "folder/../{title}",
+            "folder//{title}",
+            "/{title}",
+            "{title}/",
+            "C:/Media/{title}",
+            "CON/{title}",
+            "media/LPT1.txt/{title}",
             "{title}% (upload_date)s",
             "{unknown}",
             "{title",
@@ -1568,6 +1657,9 @@ mod tests {
         ] {
             assert!(normalize_filename_template(invalid).is_err(), "accepted {invalid:?}");
         }
-        assert_eq!(normalize_filename_template("  {title} [{id}]  "), Ok(DEFAULT_FILENAME_TEMPLATE.to_owned()));
+        assert_eq!(
+            normalize_filename_template("  {title} [{id}]  "),
+            Ok(DEFAULT_FILENAME_TEMPLATE.to_owned())
+        );
     }
 }

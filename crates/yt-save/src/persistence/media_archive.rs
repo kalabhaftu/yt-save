@@ -40,14 +40,23 @@ fn media_variant(record: &DownloadRecord) -> String {
         )
     });
     // Serialization of this tuple contains only strings, booleans and options.
-    serde_json::to_string(&(
+    let base = (
         record.download_mode.as_database_value(),
         audio,
         video,
         record.selected_format_id.as_deref(),
         subtitles,
-    ))
-    .expect("serialize media variant")
+    );
+    if video.is_some()
+        && (record.video_codec != VideoCodecPreference::Automatic
+            || record.video_container != VideoContainer::Automatic)
+    {
+        serde_json::to_string(&(
+            base, record.video_codec.as_database_value(), record.video_container.as_database_value(),
+        )).expect("serialize media variant")
+    } else {
+        serde_json::to_string(&base).expect("serialize media variant")
+    }
 }
 
 impl Store {

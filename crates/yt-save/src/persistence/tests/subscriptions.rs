@@ -38,6 +38,33 @@ async fn new_subscription_store() -> (PathBuf, Store) {
     (temp_dir, store)
 }
 
+#[tokio::test]
+async fn skipped_subscription_item_remains_ignored_after_queue_removal_and_recheck() {
+    let (temp_dir, store) = new_subscription_store().await;
+    let entry = subscription_entry("example:one", Some("one"), "https://example.test/one", "One", Some(1), true);
+    store.record_playlist_subscription_check(
+        "sub-1".to_owned(), "Playlist".to_owned(), "Example".to_owned(), 20, vec![entry.clone()],
+    ).await.unwrap();
+    store.queue_playlist_subscription_entries("sub-1".to_owned(), vec![PlaylistSubscriptionQueueItem {
+        media_key: entry.media_key.clone(),
+        record: subscription_download("job-one", &entry.media_url, 21),
+    }]).await.unwrap();
+    let mut job = store.claim_queued_download_if_next("job-one", 22).await.unwrap().unwrap();
+    job.status = "Skipped".to_owned();
+    job.updated_at = 23;
+    assert!(store.finish_download(job).await.unwrap());
+    assert!(store.remove_download("job-one").await.unwrap());
+    store.record_playlist_subscription_check(
+        "sub-1".to_owned(), "Playlist".to_owned(), "Example".to_owned(), 24, vec![entry],
+    ).await.unwrap();
+    let entries = store.list_playlist_subscription_entries("sub-1".to_owned()).await.unwrap();
+    assert_eq!(entries[0].state, "ignored");
+    assert!(entries[0].download_id.is_none());
+    assert!(entries[0].completed_at.is_none());
+    drop(store);
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
+
 async fn add_playlist_subscription(store: &Store, id: &str, created_at: i64) {
     store
         .create_playlist_subscription(

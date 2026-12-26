@@ -2,10 +2,40 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$Configuration = "release",
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$SigningCertificateThumbprint,
+    [string]$SignToolPath,
+    [string]$TimestampUrl = "http://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
+if ($SigningCertificateThumbprint) {
+    $SigningCertificateThumbprint = $SigningCertificateThumbprint.Replace(" ", "").ToUpperInvariant()
+    if ($SigningCertificateThumbprint -notmatch '^[0-9A-F]{40}$') {
+        throw "The signing certificate thumbprint must contain 40 hexadecimal characters."
+    }
+    $timestampUri = $null
+    if (-not [Uri]::TryCreate($TimestampUrl, [UriKind]::Absolute, [ref]$timestampUri) -or
+        $timestampUri.Scheme -notin @("http", "https") -or $timestampUri.UserInfo) {
+        throw "The timestamp URL must be an absolute HTTP or HTTPS URL without credentials."
+    }
+    if ($SignToolPath) {
+        $signTool = Get-Command -Name $SignToolPath -CommandType Application -ErrorAction Stop
+    } else {
+        $signTool = Get-Command signtool.exe -CommandType Application -ErrorAction Stop
+    }
+} elseif ($SignToolPath) {
+    throw "A signing certificate thumbprint is required when SignToolPath is supplied."
+}
+
+function Invoke-YtSaveArtifactSigning {
+    param([Parameter(Mandatory)][string]$ArtifactPath)
+    if (-not $SigningCertificateThumbprint) { return }
+    & $signTool.Source sign /sha1 $SigningCertificateThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 $ArtifactPath
+    if ($LASTEXITCODE -ne 0) { throw "Signing failed for $ArtifactPath with exit code $LASTEXITCODE." }
+    & $signTool.Source verify /pa /all /v $ArtifactPath
+    if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $ArtifactPath with exit code $LASTEXITCODE." }
+}
 $root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot ".."))
 $branding = Get-Content -Raw -LiteralPath (Join-Path $root "branding.json") | ConvertFrom-Json
 $targetDirectory = [System.IO.Path]::GetFullPath((Join-Path $root "target"))
@@ -81,6 +111,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Verified dependency acquisition failed with exit code $LASTEXITCODE." }
 
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDirectory $branding.executable_name)
+    Invoke-YtSaveArtifactSigning -ArtifactPath (Join-Path $stageDirectory $branding.executable_name)
     Copy-Item -LiteralPath (Join-Path $root "LICENSE") -Destination $stageDirectory
     Copy-Item -LiteralPath (Join-Path $root "THIRD_PARTY_NOTICES.md") -Destination $stageDirectory
     foreach ($required in @("yt-dlp.exe", "deno.exe", "ffmpeg.exe", "ffprobe.exe")) {
@@ -126,6 +157,8 @@ try {
     if (-not (Test-Path -LiteralPath $msiPath) -or -not (Test-Path -LiteralPath $setupPath)) {
         throw "The packaging tools exited successfully but one or more installer files are missing."
     }
+    Invoke-YtSaveArtifactSigning -ArtifactPath $msiPath
+    Invoke-YtSaveArtifactSigning -ArtifactPath $setupPath
     Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath, $setupPath |
         ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(), [System.IO.Path]::GetFileName($_.Path) } |
         Set-Content -Encoding ascii -LiteralPath $checksumPath

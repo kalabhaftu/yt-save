@@ -12,7 +12,7 @@ use crate::{
     app_update::AppUpdateChannel,
     model::{
         AudioFormat, AudioQuality, DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy,
-        NamedDownloadPreset, SubtitleFormat, VideoQuality, DEFAULT_FILENAME_TEMPLATE,
+        NamedDownloadPreset, SubtitleFormat, VideoQuality, VideoCodecPreference, VideoContainer, DEFAULT_FILENAME_TEMPLATE,
         MAX_SAVED_DOWNLOAD_PRESETS,
         is_supported_schedule_repeat_interval, normalize_download_speed_limit,
         normalize_filename_template, normalize_saved_download_preset_name, normalized_host_key,
@@ -204,7 +204,9 @@ impl Store {
                     filename_template TEXT NOT NULL DEFAULT '{title} [{id}]',
                     collision_policy TEXT NOT NULL DEFAULT 'preserve',
                     media_id TEXT,
-                    media_identity TEXT
+                    media_identity TEXT,
+                    video_codec TEXT NOT NULL DEFAULT 'automatic',
+                    video_container TEXT NOT NULL DEFAULT 'automatic'
                  );
                  CREATE TABLE IF NOT EXISTS media_archive (
                     media_identity TEXT NOT NULL,
@@ -334,6 +336,8 @@ impl Store {
                 ("collision_policy", "TEXT NOT NULL DEFAULT 'preserve'"),
                 ("media_id", "TEXT"),
                 ("media_identity", "TEXT"),
+                ("video_codec", "TEXT NOT NULL DEFAULT 'automatic'"),
+                ("video_container", "TEXT NOT NULL DEFAULT 'automatic'"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -424,7 +428,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             download_directory, queue_rank, priority, retry_attempts, next_retry_at,
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
-            schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity
+            schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
+            video_codec, video_container
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -436,7 +441,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :priority, :retry_attempts, :next_retry_at,
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
-            :filename_template, :collision_policy, :media_id, :media_identity
+            :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -464,7 +469,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             download_speed_limit_bytes_per_second=excluded.download_speed_limit_bytes_per_second,
             filename_template=excluded.filename_template,
             collision_policy=excluded.collision_policy, media_id=excluded.media_id,
-            media_identity=excluded.media_identity",
+            media_identity=excluded.media_identity, video_codec=excluded.video_codec,
+            video_container=excluded.video_container",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -504,6 +510,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":collision_policy": record.collision_policy.as_database_value(),
             ":media_id": record.media_id,
             ":media_identity": media_archive::media_identity(record),
+            ":video_codec": record.video_codec.as_database_value(),
+            ":video_container": record.video_container.as_database_value(),
         },
     )?;
     Ok(())
@@ -600,7 +608,8 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 priority, download_directory, retry_attempts, next_retry_at,
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
-                schedule_repeat_interval_seconds, filename_template, collision_policy, media_id
+                schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
+                video_codec, video_container
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -642,6 +651,8 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 filename_template: normalized_filename_template_from_row(row, 33)?,
                 collision_policy: collision_policy_from_row(row, 34)?,
                 media_id: row.get(35)?,
+                video_codec: video_codec_from_row(row, 36)?,
+                video_container: video_container_from_row(row, 37)?,
             })
         })
         .optional()?;
@@ -667,7 +678,8 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 priority, download_directory, retry_attempts, next_retry_at,
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
-                schedule_repeat_interval_seconds, filename_template, collision_policy, media_id
+                schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
+                video_codec, video_container
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -713,9 +725,21 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             filename_template: normalized_filename_template_from_row(row, 33)?,
             collision_policy: collision_policy_from_row(row, 34)?,
             media_id: row.get(35)?,
+            video_codec: video_codec_from_row(row, 36)?,
+            video_container: video_container_from_row(row, 37)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn video_codec_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<VideoCodecPreference> {
+    let value: String = row.get(index)?;
+    Ok(VideoCodecPreference::from_database_value(&value).unwrap_or_default())
+}
+
+fn video_container_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<VideoContainer> {
+    let value: String = row.get(index)?;
+    Ok(VideoContainer::from_database_value(&value).unwrap_or_default())
 }
 
 fn collision_policy_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<FileCollisionPolicy> {

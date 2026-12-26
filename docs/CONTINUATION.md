@@ -61,7 +61,7 @@ The Settings UI also has an optional default-off site-folder rule. For new singl
 - Before the current backup export edits, `cargo test --release --locked -p yt-save` compiled the prior source and reported **198 passed, 1 failed, 1 ignored**. The sole failure was a stale speed-cap expectation. After correcting that expectation, the focused release test `download_presets_round_trip_and_unknown_settings_fall_back_independently` passed (**1 passed, 0 failed**); the full suite was not repeated. These results do not verify the current backup export changes.
 - A normal `cargo build --release --locked -p yt-save` completed successfully in **8m 10s** after the current source changes. `target/release/yt-save.exe` exists (30,655,488 bytes). The only warning was the existing unused `workspace.package.authors` field. No debug build was run; `target/debug` was absent, so no space was reclaimed by cleanup. Preserve `target/release` and the WiX tooling.
 - No new runtime download, live sign-in, Windows UI, or installer acceptance was performed in this continuation. Do not claim those results.
-- The current source passed `cargo test --release --locked -p yt-save --bin yt-save` with 218 passed, 0 failed, and 1 ignored. The ignored live YouTube test was not run. Backup/restore, site folders, output patterns, collision policy, named presets, and media archive have release test coverage. Windows UI and installer acceptance remain pending.
+- The current source passed `cargo test --release --locked -p yt-save --bin yt-save` with 221 passed, 0 failed, and 1 ignored. The ignored live YouTube test was not run. Backup/restore, site folders, output patterns, collision policy, named presets, and media archive have release test coverage. Windows UI and installer acceptance remain pending.
 - `docs/FEATURE_MATRIX.md` is the current feature-by-feature evidence record. “Implemented, unverified” means exactly that; Windows runtime behavior and clean-system installer acceptance remain incomplete.
 
 ## Remaining work
@@ -69,9 +69,13 @@ The Settings UI also has an optional default-off site-folder rule. For new singl
 Continue from evidence in the full prompt and feature matrix. At minimum:
 
 1. Commit and push the current source/documentation slice to the existing public repository; never add `prompt.txt` to Git.
-2. Complete dedicated skipped state for duplicate jobs and validate live extractor identity consistency. Creator/year folders can be expressed with output patterns. Duplicate detection depends on stable extractor IDs and existing archived files. Recurring schedules and metadata/thumbnail workflows need Windows runtime acceptance.
+2. Dedicated skipped state is implemented. Live extractor identity consistency remains to be verified. Creator/year folders can be expressed with output patterns. Duplicate detection depends on stable extractor IDs and existing archived files. Recurring schedules and metadata/thumbnail workflows need Windows runtime acceptance.
 3. Complete real Windows acceptance for WebView2 sign-in/cookie refresh and cleanup, non-YouTube extractors, video/audio/subtitle workflows, pause/resume/recovery, clipboard/tray behavior, DPI/focus, and both installers.
 4. Audit dependency pins, signatures/digests, licenses/notices, installer scope/upgrade/uninstall behavior, logging/privacy, and preservation of user data against the master prompt.
 5. Update the feature matrix only with evidence actually obtained.
 
 Do not delete the project, `target/`, downloads, application data, dependency caches, installers, or other generated outputs as part of continuing this goal. No deletion or project-removal script was created in this continuation.
+
+## Latest video and packaging changes
+
+Video codec preferences and container remux choices are saved per job and preset. The release suite passed with 221 tests and one ignored live test. Skipped subscription entries become ignored in the subscription archive. Optional Authenticode signing is available in the Windows packaging script. PowerShell parsing passed. Signing with a real certificate and live remux compatibility remain unverified.

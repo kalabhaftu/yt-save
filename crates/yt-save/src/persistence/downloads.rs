@@ -304,7 +304,7 @@ impl Store {
                     transaction.commit()?;
                     return Ok(false);
                 };
-                if !matches!(status.as_str(), "Completed" | "Failed" | "Canceled" | "Interrupted") {
+                if !matches!(status.as_str(), "Completed" | "Failed" | "Canceled" | "Interrupted" | "Skipped") {
                     transaction.commit()?;
                     return Ok(false);
                 }
@@ -586,6 +586,7 @@ impl Store {
         let total_bytes = sqlite_integer(record.total_bytes, "total_bytes")?;
         let eta_seconds = sqlite_integer(record.eta_seconds, "eta_seconds")?;
         let completed = record.status == "Completed";
+        let skipped = record.status == "Skipped";
         let completed_id = record.id.clone();
         let completed_at = record.updated_at;
         let store = self.clone();
@@ -628,6 +629,17 @@ impl Store {
                     if let Some(next_run) = next_scheduled_run.as_ref() {
                         save_download_record(&transaction, next_run)?;
                     }
+                }
+                if affected == 1 && skipped {
+                    // A duplicate was deliberately skipped. Keep the archive entry
+                    // dismissed so future checks do not queue it again.
+                    transaction.execute(
+                        "UPDATE playlist_subscription_entries
+                         SET state = 'ignored', state_updated_at = :updated_at,
+                             download_id = NULL, completed_at = NULL
+                         WHERE download_id = :id AND state = 'queued'",
+                        named_params! { ":id": completed_id, ":updated_at": completed_at },
+                    )?;
                 }
                 transaction.commit()?;
                 Ok(affected > 0)

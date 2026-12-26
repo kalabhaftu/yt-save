@@ -50,7 +50,7 @@ use crate::{
     },
     history::download_history_csv,
     model::{
-        DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy, MediaFormatOption, MediaMetadata,
+        DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy, VideoCodecPreference, VideoContainer, MediaFormatOption, MediaMetadata,
         NamedDownloadPreset, PlaylistEntry, PlaylistMediaEntry, SubtitleFormat, download_speed_limit_label,
         format_bytes, format_duration, format_is_available, is_safe_format_id,
         normalize_filename_template,
@@ -467,6 +467,8 @@ fn playlist_subscription_auto_queue_items(
             record.playlist_group_id = Some(group_id.clone());
             record.playlist_group_title = Some(playlist_title.to_owned());
             record.collision_policy = presets.collision_policy;
+            record.video_codec = presets.video_codec;
+            record.video_container = presets.video_container;
             record.download_mode = presets.mode;
             record.audio_format = presets.audio_format;
             record.audio_quality = presets.audio_quality;
@@ -1140,6 +1142,8 @@ pub fn run() -> Result<()> {
     window.set_download_directory(download_directory_text.into());
     window.set_filename_template(filename_template.into());
     window.set_collision_policy(collision_policy_label(download_presets.collision_policy).into());
+    window.set_video_codec(video_codec_label(download_presets.video_codec).into());
+    window.set_video_container(video_container_label(download_presets.video_container).into());
     window.set_skip_duplicate_media(runtime.block_on(store.load_skip_duplicate_media())?);
     window.set_organize_media_folders(organize_media_folders);
     window.set_group_downloads_by_site(group_downloads_by_site);
@@ -3303,7 +3307,11 @@ pub fn run() -> Result<()> {
             &video_quality,
         )
         .with_download_speed_limit_label(&speed_limit_label);
-        presets.collision_policy = queue_subscription_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
+        if let Ok(current) = queue_subscription_presets.lock() {
+            presets.collision_policy = current.collision_policy;
+            presets.video_codec = current.video_codec;
+            presets.video_container = current.video_container;
+        }
         if metadata_only {
             presets.mode = DownloadMode::MetadataOnly;
         } else if thumbnail_only {
@@ -3367,6 +3375,8 @@ pub fn run() -> Result<()> {
                     record.playlist_group_id = Some(group_id.clone());
                     record.playlist_group_title = Some(subscription.title.clone());
                     record.collision_policy = presets.collision_policy;
+                    record.video_codec = presets.video_codec;
+                    record.video_container = presets.video_container;
             record.download_mode = presets.mode;
                     record.audio_format = presets.audio_format;
                     record.audio_quality = presets.audio_quality;
@@ -3567,7 +3577,11 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
-        download_presets.collision_policy = enqueue_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
+        if let Ok(current) = enqueue_presets.lock() {
+            download_presets.collision_policy = current.collision_policy;
+            download_presets.video_codec = current.video_codec;
+            download_presets.video_container = current.video_container;
+        }
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
         } else if metadata_only {
@@ -3576,6 +3590,8 @@ pub fn run() -> Result<()> {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
         record.collision_policy = download_presets.collision_policy;
+        record.video_codec = download_presets.video_codec;
+        record.video_container = download_presets.video_container;
         record.download_mode = download_presets.mode;
         let selected_format_id = match selected_format_id_from_ui(
             &selected_exact_format,
@@ -3859,7 +3875,11 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
-        download_presets.collision_policy = batch_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
+        if let Ok(current) = batch_presets.lock() {
+            download_presets.collision_policy = current.collision_policy;
+            download_presets.video_codec = current.video_codec;
+            download_presets.video_container = current.video_container;
+        }
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
         } else if metadata_only {
@@ -4314,7 +4334,11 @@ pub fn run() -> Result<()> {
             &selected_video_quality,
         )
         .with_download_speed_limit_label(&selected_speed_limit);
-        download_presets.collision_policy = selected_presets.lock().map(|current| current.collision_policy).unwrap_or_default();
+        if let Ok(current) = selected_presets.lock() {
+            download_presets.collision_policy = current.collision_policy;
+            download_presets.video_codec = current.video_codec;
+            download_presets.video_container = current.video_container;
+        }
         if metadata_only {
             download_presets.mode = DownloadMode::MetadataOnly;
         } else if thumbnail_only {
@@ -4385,6 +4409,8 @@ pub fn run() -> Result<()> {
                 record.playlist_group_id = Some(playlist_group_id.clone());
                 record.playlist_group_title = Some(playlist_group_title.clone());
                 record.collision_policy = download_presets.collision_policy;
+                record.video_codec = download_presets.video_codec;
+                record.video_container = download_presets.video_container;
         record.download_mode = download_presets.mode;
                 record.audio_format = download_presets.audio_format;
                 record.audio_quality = download_presets.audio_quality;
@@ -4795,6 +4821,33 @@ pub fn run() -> Result<()> {
             }
         });
     });
+    let video_state = presets_state.clone();
+    let video_generation = presets_generation.clone();
+    let video_lock = presets_write_lock.clone();
+    let video_store = presets_store.clone();
+    let video_events = presets_events.clone();
+    let video_handle = presets_handle.clone();
+    window.on_video_output_preferences_changed(move |codec, container| {
+        let Some(codec) = video_codec_from_label(codec.as_str()) else { return; };
+        let Some(container) = video_container_from_label(container.as_str()) else { return; };
+        let current = match video_state.lock() {
+            Ok(mut current) => { current.video_codec = codec; current.video_container = container; *current }
+            Err(_) => { error!("current New Download choices are unavailable"); return; }
+        };
+        let generation_state = video_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = video_lock.clone();
+        let store = video_store.clone();
+        let events = video_events.clone();
+        video_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation { return; }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save video output preferences");
+                let _ = events.send(UiEvent::Status(format!("Could not save video output preferences: {error}")));
+            }
+        });
+    });
     window.on_download_presets_changed(
         move |audio_only, video_only, subtitle_only, metadata_only, thumbnail_only, audio_format, audio_quality, video_quality, speed_limit| {
             if preset_apply_guard.load(Ordering::Acquire) {
@@ -4818,6 +4871,8 @@ pub fn run() -> Result<()> {
             match presets_state.lock() {
                 Ok(mut current) => {
                     presets.collision_policy = current.collision_policy;
+                    presets.video_codec = current.video_codec;
+                    presets.video_container = current.video_container;
                     *current = presets;
                 }
                 Err(_) => {
@@ -5111,6 +5166,8 @@ pub fn run() -> Result<()> {
                         model_values.presets.mode == DownloadMode::ThumbnailOnly,
                     );
                     window.set_collision_policy(collision_policy_label(model_values.presets.collision_policy).into());
+                    window.set_video_codec(video_codec_label(model_values.presets.video_codec).into());
+                    window.set_video_container(video_container_label(model_values.presets.video_container).into());
                     window.set_audio_format(model_values.presets.audio_format.as_database_value().into());
                     window.set_audio_quality(model_values.presets.audio_quality.as_database_value().into());
                     window.set_video_quality(model_values.presets.video_quality.label().into());
@@ -6479,10 +6536,12 @@ async fn run_download_job(
             {
                 match store.find_duplicate_media(&active).await {
                     Ok(Some(duplicate)) if duplicate.status == "Completed" => {
-                        active.status = "Failed".to_owned();
+                        active.status = "Skipped".to_owned();
                         active.error = Some(format!("Skipped: matching media was already completed ({}).", duplicate.download_id));
                         active.updated_at = now();
-                        let _ = finish_failed_job(active, &store).await;
+                        if let Err(error) = store.finish_download(active).await {
+                            error!(%error, "persist skipped duplicate download");
+                        }
                         let _ = events.send(UiEvent::Refresh);
                         let _ = events.send(UiEvent::Status("Skipped an item already in the media archive.".to_owned()));
                         return;
@@ -6615,6 +6674,7 @@ async fn run_download_job(
                     .with_download_speed_limit(active.download_speed_limit_bytes_per_second)
                     .with_filename_template(active.filename_template.clone())
                     .with_collision_policy(active.collision_policy, &active.id)
+                    .with_video_output_preferences(active.video_codec, active.video_container)
                     .with_subtitle_options(
                         active.subtitle_languages.clone(),
                         active.subtitle_format,
@@ -7001,6 +7061,8 @@ fn queued_batch_record(
     record.title = title;
     record.source = source;
     record.collision_policy = settings.presets.collision_policy;
+    record.video_codec = settings.presets.video_codec;
+    record.video_container = settings.presets.video_container;
     record.download_mode = settings.presets.mode;
     record.audio_format = settings.presets.audio_format;
     record.audio_quality = settings.presets.audio_quality;
@@ -7266,7 +7328,7 @@ fn row_view_with_queue_position(
             record.downloaded_bytes,
             record.total_bytes,
         ) {
-            ("Failed" | "Canceled" | "Interrupted", Some(error), _, _) => error.to_owned(),
+            ("Failed" | "Canceled" | "Interrupted" | "Skipped", Some(error), _, _) => error.to_owned(),
             (_, _, Some(downloaded), Some(total)) => {
                 format!("{} of {}", format_bytes(Some(downloaded)), format_bytes(Some(total)))
             }
@@ -7415,6 +7477,46 @@ async fn filter_duplicate_records(store: &Store, records: Vec<DownloadRecord>) -
     (retained, skipped)
 }
 
+fn video_codec_label(codec: VideoCodecPreference) -> &'static str {
+    match codec {
+        VideoCodecPreference::Automatic => "Automatic",
+        VideoCodecPreference::H264 => "H.264",
+        VideoCodecPreference::H265 => "H.265",
+        VideoCodecPreference::Vp9 => "VP9",
+        VideoCodecPreference::Av1 => "AV1",
+    }
+}
+
+fn video_codec_from_label(label: &str) -> Option<VideoCodecPreference> {
+    match label {
+        "Automatic" => Some(VideoCodecPreference::Automatic),
+        "H.264" => Some(VideoCodecPreference::H264),
+        "H.265" => Some(VideoCodecPreference::H265),
+        "VP9" => Some(VideoCodecPreference::Vp9),
+        "AV1" => Some(VideoCodecPreference::Av1),
+        _ => None,
+    }
+}
+
+fn video_container_label(container: VideoContainer) -> &'static str {
+    match container {
+        VideoContainer::Automatic => "Automatic",
+        VideoContainer::Mp4 => "MP4",
+        VideoContainer::Mkv => "MKV",
+        VideoContainer::Webm => "WebM",
+    }
+}
+
+fn video_container_from_label(label: &str) -> Option<VideoContainer> {
+    match label {
+        "Automatic" => Some(VideoContainer::Automatic),
+        "MP4" => Some(VideoContainer::Mp4),
+        "MKV" => Some(VideoContainer::Mkv),
+        "WebM" => Some(VideoContainer::Webm),
+        _ => None,
+    }
+}
+
 fn collision_policy_label(policy: FileCollisionPolicy) -> &'static str {
     match policy {
         FileCollisionPolicy::Preserve => "Preserve",
@@ -7490,6 +7592,8 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
         completed.download_speed_limit_bytes_per_second;
     next.filename_template = completed.filename_template.clone();
     next.collision_policy = completed.collision_policy;
+    next.video_codec = completed.video_codec;
+    next.video_container = completed.video_container;
     next.download_directory = completed.download_directory.clone();
     next.title = completed.title.clone();
     next.source = completed.source.clone();

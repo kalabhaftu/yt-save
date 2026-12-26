@@ -293,6 +293,8 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let store = Store::open(db_path.clone()).unwrap();
     assert_eq!(store.load_download_presets().await.unwrap(), DownloadPresets::default());
     let audio_presets = DownloadPresets {
+        video_codec: VideoCodecPreference::H265,
+        video_container: VideoContainer::Mkv,
         collision_policy: FileCollisionPolicy::SeparateCopy,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Flac,
@@ -310,6 +312,8 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..audio_presets };
     assert_eq!(store.load_download_presets().await.unwrap(), audio_presets_with_speed);
     let presets = DownloadPresets {
+        video_codec: VideoCodecPreference::Vp9,
+        video_container: VideoContainer::Webm,
         collision_policy: FileCollisionPolicy::Replace,
         mode: DownloadMode::VideoOnly,
         audio_format: AudioFormat::Flac,
@@ -391,6 +395,8 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
     store.set_download_speed_limit(newer_speed_limit, 20).await.unwrap();
 
     let older_enqueue_presets = DownloadPresets {
+        video_codec: VideoCodecPreference::Automatic,
+        video_container: VideoContainer::Automatic,
         collision_policy: FileCollisionPolicy::default(),
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Mp3,
@@ -533,6 +539,8 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let db_path = temp_dir.join("state.sqlite");
     let store = Store::open(db_path.clone()).unwrap();
     let job_presets = DownloadPresets {
+        video_codec: VideoCodecPreference::H264,
+        video_container: VideoContainer::Mp4,
         collision_policy: FileCollisionPolicy::Replace,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::Opus,
@@ -551,6 +559,8 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     job.collision_policy = job_presets.collision_policy;
     store.save_download(job).await.unwrap();
     let resume_presets = DownloadPresets {
+        video_codec: VideoCodecPreference::H265,
+        video_container: VideoContainer::Mkv,
         collision_policy: FileCollisionPolicy::SeparateCopy,
         mode: DownloadMode::AudioOnly,
         audio_format: AudioFormat::M4a,
@@ -574,6 +584,8 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     store.save_download(paused_job).await.unwrap();
 
     let current_form = DownloadPresets {
+        video_codec: VideoCodecPreference::Av1,
+        video_container: VideoContainer::Webm,
         collision_policy: FileCollisionPolicy::Preserve,
         mode: DownloadMode::Video,
         audio_format: AudioFormat::Aac,

@@ -315,6 +315,71 @@ pub enum VideoQuality {
     Lowest,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodecPreference {
+    #[default]
+    Automatic,
+    H264,
+    H265,
+    Vp9,
+    Av1,
+}
+
+impl VideoCodecPreference {
+    pub fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::H264 => "h264",
+            Self::H265 => "h265",
+            Self::Vp9 => "vp9",
+            Self::Av1 => "av1",
+        }
+    }
+
+    pub fn from_database_value(value: &str) -> Option<Self> {
+        match value {
+            "automatic" => Some(Self::Automatic),
+            "h264" => Some(Self::H264),
+            "h265" => Some(Self::H265),
+            "vp9" => Some(Self::Vp9),
+            "av1" => Some(Self::Av1),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoContainer {
+    #[default]
+    Automatic,
+    Mp4,
+    Mkv,
+    Webm,
+}
+
+impl VideoContainer {
+    pub fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+            Self::Webm => "webm",
+        }
+    }
+
+    pub fn from_database_value(value: &str) -> Option<Self> {
+        match value {
+            "automatic" => Some(Self::Automatic),
+            "mp4" => Some(Self::Mp4),
+            "mkv" => Some(Self::Mkv),
+            "webm" => Some(Self::Webm),
+            _ => None,
+        }
+    }
+}
+
 impl VideoQuality {
     pub fn as_database_value(self) -> &'static str {
         match self {
@@ -429,6 +494,10 @@ impl FileCollisionPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadPresets {
+    #[serde(default)]
+    pub video_codec: VideoCodecPreference,
+    #[serde(default)]
+    pub video_container: VideoContainer,
     #[serde(default)]
     pub collision_policy: FileCollisionPolicy,
     pub mode: DownloadMode,
@@ -632,6 +701,8 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            video_codec: VideoCodecPreference::default(),
+            video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
             mode: mode.and_then(DownloadMode::from_database_value).unwrap_or_default(),
             audio_format: audio_format
@@ -657,6 +728,8 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            video_codec: VideoCodecPreference::default(),
+            video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
             mode: if audio_only {
                 DownloadMode::AudioOnly
@@ -1020,6 +1093,8 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    pub video_codec: VideoCodecPreference,
+    pub video_container: VideoContainer,
     pub collision_policy: FileCollisionPolicy,
     pub id: String,
     /// Stable extractor-scoped media identity when analysis supplies one.
@@ -1075,6 +1150,8 @@ pub struct DownloadRecord {
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            video_codec: VideoCodecPreference::default(),
+            video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
             id,
             media_id: None,

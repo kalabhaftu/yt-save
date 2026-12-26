@@ -124,6 +124,8 @@ export component MainWindow inherits Window {
     in-out property <string> filename-template: "{title} [{id}]";
     in-out property <string> collision-policy: "Preserve";
     in-out property <bool> skip-duplicate-media: false;
+    in-out property <string> video-codec: "Automatic";
+    in-out property <string> video-container: "Automatic";
     in-out property <string> status-message: "Paste a media URL to get started.";
     in-out property <bool> database-backup-in-progress: false;
     in-out property <bool> database-restore-pending: false;
@@ -235,6 +237,7 @@ export component MainWindow inherits Window {
     callback filename-template-save-requested(string);
     callback collision-policy-changed(string);
     callback skip-duplicate-media-changed(bool);
+    callback video-output-preferences-changed(string, string);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -1456,6 +1459,35 @@ export component MainWindow inherits Window {
                                 }
                             }
                             HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                Text { text: "Video output"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Automatic", "H.264", "H.265", "VP9", "AV1"];
+                                    current-value: root.video-codec;
+                                    selected(value) => {
+                                        root.video-codec = value;
+                                        root.video-output-preferences-changed(value, root.video-container);
+                                    }
+                                }
+                                ComboBox {
+                                    horizontal-stretch: 1;
+                                    model: ["Automatic", "MP4", "MKV", "WebM"];
+                                    current-value: root.video-container;
+                                    selected(value) => {
+                                        root.video-container = value;
+                                        root.video-output-preferences-changed(root.video-codec, value);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "Codec is a preference. A chosen container remuxes without re-encoding and may fail if streams are incompatible.";
+                                color: #727b92;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
                                 height: 36px;
                                 spacing: 8px;
                                 Text {
@@ -2269,7 +2301,7 @@ export component MainWindow inherits Window {
                                                 Text { text: "Cancel"; color: #c4c9d7; font-size: 10px; horizontal-alignment: center; vertical-alignment: center; }
                                                 TouchArea { clicked => { root.cancel-download-requested(row.id); } }
                                             }
-                                            if row.status == "Completed" || row.status == "Failed" || row.status == "Canceled" || row.status == "Interrupted" : Rectangle {
+                                            if row.status == "Completed" || row.status == "Failed" || row.status == "Canceled" || row.status == "Interrupted" || row.status == "Skipped" : Rectangle {
                                                 width: 54px;
                                                 height: 24px;
                                                 border-radius: 6px;

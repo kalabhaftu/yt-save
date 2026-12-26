@@ -1,6 +1,26 @@
 use super::super::*;
 
 #[tokio::test]
+async fn skipped_duplicate_is_removable_and_does_not_retry_or_archive() {
+    let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(temp_dir.join("state.sqlite3")).unwrap();
+    let mut record = DownloadRecord::queued("skipped".to_owned(), "https://example.test/item".to_owned(), 1);
+    record.source = "Example".to_owned();
+    record.media_id = Some("item".to_owned());
+    store.save_download(record.clone()).await.unwrap();
+    assert!(store.claim_queued_download_if_next(&record.id, 2).await.unwrap().is_some());
+    record.status = "Skipped".to_owned();
+    record.error = Some("Matching media already completed".to_owned());
+    record.updated_at = 3;
+    assert!(store.finish_download(record.clone()).await.unwrap());
+    assert!(store.retry_download(&record.id, 4).await.unwrap().is_none());
+    assert!(store.find_duplicate_media(&record).await.unwrap().is_none());
+    assert!(store.remove_download(&record.id).await.unwrap());
+    drop(store);
+    std::fs::remove_dir_all(temp_dir).unwrap();
+}
+
+#[tokio::test]
 async fn media_archive_survives_history_removal_and_distinguishes_variants() {
     let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let store = Store::open(directory.join("state.sqlite")).unwrap();
@@ -63,6 +83,8 @@ async fn download_state_survives_reopening_the_database() {
     record.video_quality = VideoQuality::P2160;
     record.filename_template = "{creator} - {title} [{id}]".to_owned();
     record.collision_policy = FileCollisionPolicy::SeparateCopy;
+    record.video_codec = VideoCodecPreference::H265;
+    record.video_container = VideoContainer::Mkv;
     record.downloaded_bytes = Some(345);
     record.total_bytes = Some(1_000);
     record.eta_seconds = Some(12);
@@ -87,6 +109,8 @@ async fn download_state_survives_reopening_the_database() {
     assert_eq!(rows[0].video_quality, VideoQuality::P2160);
     assert_eq!(rows[0].filename_template, "{creator} - {title} [{id}]");
     assert_eq!(rows[0].collision_policy, FileCollisionPolicy::SeparateCopy);
+    assert_eq!(rows[0].video_codec, VideoCodecPreference::H265);
+    assert_eq!(rows[0].video_container, VideoContainer::Mkv);
     assert!(rows[0].queue_order > 0);
     assert_eq!(rows[0].priority, 0);
     std::fs::remove_dir_all(temp_dir).unwrap();

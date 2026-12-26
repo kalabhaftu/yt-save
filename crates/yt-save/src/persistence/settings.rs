@@ -228,6 +228,10 @@ impl Store {
                     .as_deref()
                     .and_then(FileCollisionPolicy::from_database_value)
                     .unwrap_or_default();
+                presets.video_codec = setting_value(connection, "new_download_video_codec")?
+                    .as_deref().and_then(VideoCodecPreference::from_database_value).unwrap_or_default();
+                presets.video_container = setting_value(connection, "new_download_video_container")?
+                    .as_deref().and_then(VideoContainer::from_database_value).unwrap_or_default();
                 Ok(presets)
             })
         })
@@ -822,7 +826,9 @@ impl Store {
                         ('new_download_audio_quality', :audio_quality, :updated),
                         ('new_download_video_quality', :video_quality, :updated),
                         ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated),
-                        ('download_collision_policy', :collision_policy, :updated)
+                        ('download_collision_policy', :collision_policy, :updated),
+                        ('new_download_video_codec', :video_codec, :updated),
+                        ('new_download_video_container', :video_container, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
                      WHERE app_settings.updated_at <= excluded.updated_at",
@@ -833,6 +839,8 @@ impl Store {
                         ":video_quality": video_quality,
                         ":speed_limit": speed_limit,
                         ":collision_policy": presets.collision_policy.as_database_value(),
+                        ":video_codec": presets.video_codec.as_database_value(),
+                        ":video_container": presets.video_container.as_database_value(),
                         ":updated": updated_at,
                     },
                 )?;

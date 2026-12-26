@@ -22,6 +22,7 @@ use crate::{
     dependencies::DependencyPaths,
     model::{
         AudioFormat, AudioQuality, DownloadMode, FileCollisionPolicy, MediaMetadata, SubtitleFormat, VideoQuality,
+        VideoCodecPreference, VideoContainer,
         download_speed_limit_argument, is_safe_format_id, normalize_download_speed_limit,
         normalize_subtitle_languages, yt_dlp_output_template, DEFAULT_FILENAME_TEMPLATE,
     },
@@ -68,6 +69,8 @@ pub(crate) struct DownloadOptions {
     filename_template: String,
     collision_policy: FileCollisionPolicy,
     collision_job_id: String,
+    video_codec: VideoCodecPreference,
+    video_container: VideoContainer,
 }
 
 impl Default for DownloadOptions {
@@ -87,6 +90,8 @@ impl Default for DownloadOptions {
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             collision_policy: FileCollisionPolicy::default(),
             collision_job_id: String::new(),
+            video_codec: VideoCodecPreference::default(),
+            video_container: VideoContainer::default(),
         }
     }
 }
@@ -112,6 +117,8 @@ impl DownloadOptions {
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
             collision_policy: FileCollisionPolicy::default(),
             collision_job_id: String::new(),
+            video_codec: VideoCodecPreference::default(),
+            video_container: VideoContainer::default(),
         }
     }
 
@@ -128,6 +135,16 @@ impl DownloadOptions {
 
     pub(crate) fn with_video_quality(mut self, video_quality: VideoQuality) -> Self {
         self.video_quality = video_quality;
+        self
+    }
+
+    pub(crate) fn with_video_output_preferences(
+        mut self,
+        codec: VideoCodecPreference,
+        container: VideoContainer,
+    ) -> Self {
+        self.video_codec = codec;
+        self.video_container = container;
         self
     }
 
@@ -800,6 +817,32 @@ impl DownloadEngine {
         {
             command.arg("--limit-rate").arg(rate);
         }
+        if matches!(options.mode, DownloadMode::Video | DownloadMode::VideoOnly) {
+            if options.selected_format_id.is_none() {
+                let codec = match options.video_codec {
+                    VideoCodecPreference::Automatic => None,
+                    VideoCodecPreference::H264 => Some("vcodec:h264"),
+                    VideoCodecPreference::H265 => Some("vcodec:h265"),
+                    VideoCodecPreference::Vp9 => Some("vcodec:vp9"),
+                    VideoCodecPreference::Av1 => Some("vcodec:av01"),
+                };
+                if let Some(codec) = codec {
+                    command.arg("--format-sort").arg(codec);
+                }
+            }
+            let container = match options.video_container {
+                VideoContainer::Automatic => None,
+                VideoContainer::Mp4 => Some("mp4"),
+                VideoContainer::Mkv => Some("mkv"),
+                VideoContainer::Webm => Some("webm"),
+            };
+            if let Some(container) = container {
+                if !self.dependencies.ffmpeg.is_file() {
+                    bail!("Remuxing video requires the bundled FFmpeg executable.");
+                }
+                command.arg("--remux-video").arg(container);
+            }
+        }
         match options.mode {
             DownloadMode::Video => {
                 command
@@ -1271,6 +1314,49 @@ fn url_host(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::dependencies::DependencyPaths;
+
+    #[test]
+    fn video_output_preferences_sort_and_remux_only_video_jobs() {
+        let root = std::env::temp_dir().join(format!("yt-save-engine-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ffmpeg = root.join("ffmpeg.exe");
+        std::fs::write(&ffmpeg, b"fixture").unwrap();
+        let dependencies = DependencyPaths {
+            directory: root.clone(),
+            yt_dlp: root.join("yt-dlp.exe"),
+            deno: root.join("deno.exe"),
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: root.join("ffprobe.exe"),
+        };
+        let engine = DownloadEngine::new(dependencies, root.clone());
+        let arguments = |mode, codec, container| {
+            engine.download_command(
+                "https://example.test/video", None,
+                DownloadOptions::new(mode, AudioFormat::Original, AudioQuality::Best)
+                    .with_video_output_preferences(codec, container),
+            ).unwrap().as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+        };
+        for (codec, expected) in [
+            (VideoCodecPreference::H264, "vcodec:h264"),
+            (VideoCodecPreference::H265, "vcodec:h265"),
+            (VideoCodecPreference::Vp9, "vcodec:vp9"),
+            (VideoCodecPreference::Av1, "vcodec:av01"),
+        ] {
+            let args = arguments(DownloadMode::Video, codec, VideoContainer::Mkv);
+            let sort = args.iter().position(|arg| arg == "--format-sort").unwrap();
+            assert_eq!(args[sort + 1], expected);
+            let remux = args.iter().position(|arg| arg == "--remux-video").unwrap();
+            assert_eq!(args[remux + 1], "mkv");
+        }
+        let audio = arguments(DownloadMode::AudioOnly, VideoCodecPreference::H264, VideoContainer::Mp4);
+        assert!(!audio.iter().any(|arg| arg == "--format-sort" || arg == "--remux-video"));
+        std::fs::remove_file(ffmpeg).unwrap();
+        assert!(engine.download_command(
+            "https://example.test/video", None,
+            DownloadOptions::default().with_video_output_preferences(VideoCodecPreference::Automatic, VideoContainer::Mp4),
+        ).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn logged_url_host_excludes_credentials_ports_queries_and_fragments() {

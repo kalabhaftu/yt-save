@@ -11,7 +11,7 @@ use crate::{
 use super::UiEvent;
 
 pub(super) type LibraryCacheSignature =
-    Vec<(String, String, String, String, Option<String>, String, Option<u64>, i64)>;
+    Vec<(String, String, String, String, Option<String>, String, Option<u64>, i64, String, String)>;
 
 #[derive(Clone)]
 pub(super) struct LibraryCacheEntry {
@@ -36,6 +36,8 @@ pub(super) fn library_cache_signature_for(records: &[DownloadRecord]) -> Library
                 record.download_mode.as_database_value().to_owned(),
                 record.total_bytes,
                 record.updated_at,
+                record.notes.clone(),
+                record.tags.clone(),
             )
         })
         .collect()
@@ -110,11 +112,8 @@ pub(super) fn scan_library_entries(records: &[DownloadRecord]) -> Vec<LibraryCac
             let downloaded_at = chrono::DateTime::from_timestamp(record.updated_at, 0)
                 .map(|timestamp| timestamp.format("%b %d, %Y").to_string())
                 .unwrap_or_else(|| "Unknown date".to_owned());
-            let file_status = if path_available {
-                "Available"
-            } else {
-                "Unavailable · locate moved file"
-            };
+            let file_status =
+                if path_available { "Available" } else { "Unavailable · locate moved file" };
             let searchable_text = [
                 record.title.as_str(),
                 source.as_str(),
@@ -122,6 +121,8 @@ pub(super) fn scan_library_entries(records: &[DownloadRecord]) -> Vec<LibraryCac
                 file_format.as_str(),
                 path,
                 record.url.as_str(),
+                record.notes.as_str(),
+                record.tags.as_str(),
             ]
             .iter()
             .map(|value| value.to_lowercase())
@@ -130,6 +131,8 @@ pub(super) fn scan_library_entries(records: &[DownloadRecord]) -> Vec<LibraryCac
             LibraryCacheEntry {
                 row: LibraryRowData {
                     id: SharedString::from(record.id.as_str()),
+                    notes: SharedString::from(record.notes.as_str()),
+                    tags: SharedString::from(record.tags.as_str()),
                     title: SharedString::from(record.title.as_str()),
                     source: SharedString::from(source),
                     kind: SharedString::from(kind),
@@ -192,6 +195,8 @@ pub(super) fn library_row_views_from_cache(
     rows.into_iter()
         .map(|entry| LibraryRowData {
             id: entry.row.id.clone(),
+            notes: entry.row.notes.clone(),
+            tags: entry.row.tags.clone(),
             title: entry.row.title.clone(),
             source: entry.row.source.clone(),
             kind: entry.row.kind.clone(),

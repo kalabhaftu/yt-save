@@ -21,10 +21,11 @@ use crate::{
     cookie_auth::{CookieLease, CookieStore},
     dependencies::DependencyPaths,
     model::{
-        AudioFormat, AudioQuality, DownloadMode, FileCollisionPolicy, MediaMetadata, SubtitleFormat, VideoQuality,
-        VideoCodecPreference, VideoContainer,
+        AudioFormat, AudioQuality, DEFAULT_FILENAME_TEMPLATE, DownloadMode, FileCollisionPolicy,
+        MediaMetadata, SubtitleFormat, VideoCodecPreference, VideoContainer, VideoQuality,
         download_speed_limit_argument, is_safe_format_id, normalize_download_speed_limit,
-        normalize_subtitle_languages, yt_dlp_output_template, DEFAULT_FILENAME_TEMPLATE,
+        normalize_subtitle_languages, time_range_seconds, validate_time_range,
+        yt_dlp_output_template,
     },
 };
 
@@ -55,6 +56,8 @@ pub(crate) fn is_retryable_engine_error(error: &anyhow::Error) -> bool {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DownloadOptions {
+    range_start_seconds: Option<f64>,
+    range_end_seconds: Option<f64>,
     mode: DownloadMode,
     audio_format: AudioFormat,
     audio_quality: AudioQuality,
@@ -76,6 +79,8 @@ pub(crate) struct DownloadOptions {
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
+            range_start_seconds: None,
+            range_end_seconds: None,
             mode: DownloadMode::default(),
             audio_format: AudioFormat::default(),
             audio_quality: AudioQuality::default(),
@@ -103,6 +108,8 @@ impl DownloadOptions {
         audio_quality: AudioQuality,
     ) -> Self {
         Self {
+            range_start_seconds: None,
+            range_end_seconds: None,
             mode,
             audio_format,
             audio_quality,
@@ -127,7 +134,17 @@ impl DownloadOptions {
         self
     }
 
-    pub(crate) fn with_collision_policy(mut self, policy: FileCollisionPolicy, job_id: &str) -> Self {
+    pub(crate) fn with_time_range(mut self, start: Option<f64>, end: Option<f64>) -> Self {
+        self.range_start_seconds = start;
+        self.range_end_seconds = end;
+        self
+    }
+
+    pub(crate) fn with_collision_policy(
+        mut self,
+        policy: FileCollisionPolicy,
+        job_id: &str,
+    ) -> Self {
         self.collision_policy = policy;
         self.collision_job_id = job_id.to_owned();
         self
@@ -688,13 +705,10 @@ impl DownloadEngine {
             .kill_on_drop(true);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            command.output(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("FFprobe media validation timed out after 30 seconds."))?
-        .context("start FFprobe media validation")?;
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("FFprobe media validation timed out after 30 seconds."))?
+            .context("start FFprobe media validation")?;
         if !output.status.success() {
             bail!(
                 "FFprobe could not read the completed media file; it may be incomplete or corrupt."
@@ -732,6 +746,8 @@ impl DownloadEngine {
         if self.dependencies.ffmpeg.is_file() {
             command.arg("--ffmpeg-location").arg(&self.dependencies.directory);
         }
+        // Bound stalled network reads so the queue can enter its retry policy.
+        command.arg("--socket-timeout").arg("30");
         #[cfg(windows)]
         command.creation_flags(0x0800_0000);
         command
@@ -763,6 +779,24 @@ impl DownloadEngine {
         let output_directory =
             options.output_directory.as_deref().unwrap_or(&self.output_directory);
         validate_output_directory(output_directory)?;
+        validate_time_range(options.range_start_seconds, options.range_end_seconds)
+            .map_err(anyhow::Error::msg)?;
+        let has_range =
+            options.range_start_seconds.is_some() || options.range_end_seconds.is_some();
+        if has_range {
+            if !matches!(
+                options.mode,
+                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+            ) {
+                bail!("Time ranges are available for video and audio downloads only.");
+            }
+            if playlist_index.is_some() {
+                bail!("Time ranges require a single media URL.");
+            }
+            if !self.dependencies.ffmpeg.is_file() {
+                bail!("Downloading a time range requires the bundled FFmpeg executable.");
+            }
+        }
         if let Some(format_id) = options.selected_format_id.as_deref() {
             if !is_safe_format_id(format_id) {
                 bail!(
@@ -780,15 +814,35 @@ impl DownloadEngine {
         }
         let mut output_template =
             yt_dlp_output_template(&options.filename_template).map_err(anyhow::Error::msg)?;
+        if has_range {
+            let start = time_range_seconds(options.range_start_seconds.unwrap_or(0.0));
+            let end = options
+                .range_end_seconds
+                .map(time_range_seconds)
+                .unwrap_or_else(|| "end".to_owned());
+            let stem = output_template
+                .strip_suffix(".%(ext)s")
+                .context("output template is missing its extension")?;
+            output_template = format!("{stem} [range {start}-{end}].%(ext)s");
+        }
         if options.collision_policy == FileCollisionPolicy::SeparateCopy {
             let id = uuid::Uuid::parse_str(&options.collision_job_id)
                 .context("separate-copy downloads require a valid job UUID")?;
             let extension = ".%(ext)s";
-            let stem = output_template.strip_suffix(extension)
+            let stem = output_template
+                .strip_suffix(extension)
                 .context("output template is missing its extension")?;
             output_template = format!("{stem} [{id}]{extension}");
         }
         let mut command = self.base_command();
+        if has_range {
+            let start = time_range_seconds(options.range_start_seconds.unwrap_or(0.0));
+            let end = options
+                .range_end_seconds
+                .map(time_range_seconds)
+                .unwrap_or_else(|| "inf".to_owned());
+            command.arg("--download-sections").arg(format!("*{start}-{end}"));
+        }
         command
             .arg("--no-warnings")
             .arg("--newline")
@@ -1199,6 +1253,13 @@ fn is_transient_yt_dlp_error(value: &str) -> bool {
         || message.contains("connection reset")
         || message.contains("connection refused")
         || message.contains("connection aborted")
+        || message.contains("connection timed out")
+        || message.contains("connection was forcibly closed")
+        || message.contains("connection was closed")
+        || message.contains("winerror 10053")
+        || message.contains("winerror 10054")
+        || message.contains("winerror 10060")
+        || message.contains("winerror 10051")
         || message.contains("remote end closed")
         || message.contains("network is unreachable")
         || message.contains("network unreachable")
@@ -1330,11 +1391,18 @@ mod tests {
         };
         let engine = DownloadEngine::new(dependencies, root.clone());
         let arguments = |mode, codec, container| {
-            engine.download_command(
-                "https://example.test/video", None,
-                DownloadOptions::new(mode, AudioFormat::Original, AudioQuality::Best)
-                    .with_video_output_preferences(codec, container),
-            ).unwrap().as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>()
+            engine
+                .download_command(
+                    "https://example.test/video",
+                    None,
+                    DownloadOptions::new(mode, AudioFormat::Original, AudioQuality::Best)
+                        .with_video_output_preferences(codec, container),
+                )
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
         };
         for (codec, expected) in [
             (VideoCodecPreference::H264, "vcodec:h264"),
@@ -1348,13 +1416,22 @@ mod tests {
             let remux = args.iter().position(|arg| arg == "--remux-video").unwrap();
             assert_eq!(args[remux + 1], "mkv");
         }
-        let audio = arguments(DownloadMode::AudioOnly, VideoCodecPreference::H264, VideoContainer::Mp4);
+        let audio =
+            arguments(DownloadMode::AudioOnly, VideoCodecPreference::H264, VideoContainer::Mp4);
         assert!(!audio.iter().any(|arg| arg == "--format-sort" || arg == "--remux-video"));
         std::fs::remove_file(ffmpeg).unwrap();
-        assert!(engine.download_command(
-            "https://example.test/video", None,
-            DownloadOptions::default().with_video_output_preferences(VideoCodecPreference::Automatic, VideoContainer::Mp4),
-        ).is_err());
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/video",
+                    None,
+                    DownloadOptions::default().with_video_output_preferences(
+                        VideoCodecPreference::Automatic,
+                        VideoContainer::Mp4
+                    ),
+                )
+                .is_err()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1735,11 +1812,22 @@ mod tests {
         );
 
         let job_id = "e47d5fb0-1521-4ed7-ae9c-14abdf93db11";
-        for policy in [FileCollisionPolicy::Preserve, FileCollisionPolicy::Replace, FileCollisionPolicy::SeparateCopy] {
-            let args = engine.download_command(
-                "https://example.test/watch/123", None,
-                DownloadOptions::default().with_collision_policy(policy, job_id),
-            ).unwrap().as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        for policy in [
+            FileCollisionPolicy::Preserve,
+            FileCollisionPolicy::Replace,
+            FileCollisionPolicy::SeparateCopy,
+        ] {
+            let args = engine
+                .download_command(
+                    "https://example.test/watch/123",
+                    None,
+                    DownloadOptions::default().with_collision_policy(policy, job_id),
+                )
+                .unwrap()
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
             let output = &args[args.iter().position(|arg| arg == "--output").unwrap() + 1];
             if policy == FileCollisionPolicy::Replace {
                 assert!(args.iter().any(|arg| arg == "--force-overwrites"));
@@ -1750,10 +1838,16 @@ mod tests {
             }
             assert_eq!(output.contains(job_id), policy == FileCollisionPolicy::SeparateCopy);
         }
-        assert!(engine.download_command(
-            "https://example.test/watch/123", None,
-            DownloadOptions::default().with_collision_policy(FileCollisionPolicy::SeparateCopy, "invalid"),
-        ).is_err());
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/watch/123",
+                    None,
+                    DownloadOptions::default()
+                        .with_collision_policy(FileCollisionPolicy::SeparateCopy, "invalid"),
+                )
+                .is_err()
+        );
 
         let invalid_template = engine.download_command(
             "https://example.test/watch/123",
@@ -1917,6 +2011,57 @@ mod tests {
                     "https://example.test/watch/123",
                     None,
                     DownloadOptions::default().with_output_directory(missing_directory),
+                )
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn time_range_uses_a_decimal_section_and_distinct_output_name() {
+        let root = std::env::temp_dir().join(format!("yt-save-engine-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ffmpeg = root.join("ffmpeg.exe");
+        std::fs::write(&ffmpeg, b"fixture").unwrap();
+        let engine = DownloadEngine::new(
+            DependencyPaths {
+                directory: root.clone(),
+                yt_dlp: root.join("yt-dlp.exe"),
+                deno: root.join("deno.exe"),
+                ffmpeg,
+                ffprobe: root.join("ffprobe.exe"),
+            },
+            root.clone(),
+        );
+        let args = engine
+            .download_command(
+                "https://example.test/watch",
+                None,
+                DownloadOptions::default().with_time_range(Some(0.001), Some(12.25)),
+            )
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        let section = args.iter().position(|arg| arg == "--download-sections").unwrap();
+        assert_eq!(args[section + 1], "*0.001-12.25");
+        assert!(args.iter().any(|arg| arg.contains("[range 0.001-12.25]")));
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/watch",
+                    None,
+                    DownloadOptions::default().with_time_range(Some(10.0), Some(2.0))
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/list",
+                    Some(1),
+                    DownloadOptions::default().with_time_range(Some(1.0), None)
                 )
                 .is_err()
         );
@@ -2289,6 +2434,9 @@ mod tests {
             "ERROR: HTTP Error 503: Service Unavailable",
             "ERROR: HTTP Error 429: Too Many Requests",
             "ERROR: connection reset by peer",
+            "ERROR: [WinError 10054] An existing connection was forcibly closed by the remote host",
+            "ERROR: [WinError 10060] A connection attempt failed",
+            "ERROR: [WinError 10051] Network is unreachable",
             "ERROR: Temporary failure in name resolution",
             "ERROR: [Errno 11001] getaddrinfo failed",
             "ERROR: [Errno -2] Name or service not known",

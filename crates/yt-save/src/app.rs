@@ -21,22 +21,25 @@ use uuid::Uuid;
 
 const AUTOMATIC_FORMAT_CHOICE: &str = "Automatic (quality preset)";
 
-mod clipboard_popup;
 mod backup;
-mod library;
-mod organization;
+mod clipboard_popup;
 #[cfg(windows)]
 mod cookie_login;
+mod library;
+mod metadata_copy;
+mod organization;
 mod tray;
+#[cfg(test)]
+use library::scan_library_entries;
 use library::{
     LibraryCacheEntry, LibraryCacheSignature, library_cache_signature_for,
     library_row_views_from_cache, request_library_scan,
 };
 use organization::{ensure_organized_directory_exists, organized_download_directory};
-#[cfg(test)]
-use library::scan_library_entries;
 use tray::{ShutdownState, cancel_staged_update_helper};
 
+#[cfg(test)]
+use crate::LibraryRowData;
 use crate::{
     AppTray, ClipboardPopup, DownloadRowData, MainWindow, PlaylistEntryRowData,
     PlaylistSubscriptionEntryRowData, PlaylistSubscriptionRowData,
@@ -50,13 +53,13 @@ use crate::{
     },
     history::download_history_csv,
     model::{
-        DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy, VideoCodecPreference, VideoContainer, MediaFormatOption, MediaMetadata,
-        NamedDownloadPreset, PlaylistEntry, PlaylistMediaEntry, SubtitleFormat, download_speed_limit_label,
-        format_bytes, format_duration, format_is_available, is_safe_format_id,
-        normalize_filename_template,
+        DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy, MediaFormatOption,
+        MediaMetadata, NamedDownloadPreset, PlaylistEntry, PlaylistMediaEntry, SubtitleFormat,
+        VideoCodecPreference, VideoContainer, download_speed_limit_label, format_bytes,
+        format_duration, format_is_available, is_safe_format_id,
+        is_supported_schedule_repeat_interval, normalize_filename_template,
         normalize_subtitle_languages, normalized_host_key, schedule_repeat_interval_from_label,
-        is_supported_schedule_repeat_interval, schedule_repeat_interval_label,
-        subtitle_languages_available,
+        schedule_repeat_interval_label, subtitle_languages_available, validate_time_range,
     },
     persistence::{
         DEFAULT_AUTO_RETRY_ATTEMPTS, DEFAULT_CONCURRENT_FRAGMENTS, DEFAULT_MAX_CONCURRENT_PER_HOST,
@@ -68,8 +71,6 @@ use crate::{
         TrayPreferences,
     },
 };
-#[cfg(test)]
-use crate::LibraryRowData;
 
 #[cfg(windows)]
 use crate::CookieLoginWindow;
@@ -249,7 +250,7 @@ struct PlaylistSubscriptionReviewState {
 struct PlaylistSubscriptionCheckResult {
     new_entries: usize,
     auto_queued_entries: usize,
-    auto_queue_skipped_for_subtitle_mode: bool,
+    auto_queue_skipped_for_individual_options: bool,
 }
 
 struct PlaylistSubscriptionSchedulerState {
@@ -469,6 +470,8 @@ fn playlist_subscription_auto_queue_items(
             record.collision_policy = presets.collision_policy;
             record.video_codec = presets.video_codec;
             record.video_container = presets.video_container;
+            record.range_start_seconds = presets.range_start_seconds;
+            record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
             record.audio_format = presets.audio_format;
             record.audio_quality = presets.audio_quality;
@@ -484,15 +487,15 @@ fn playlist_subscription_auto_queue_items(
 
 fn playlist_subscription_check_status(result: PlaylistSubscriptionCheckResult) -> String {
     if result.new_entries == 0 {
-        return if result.auto_queue_skipped_for_subtitle_mode {
-            "Playlist checked. No new entries were found. Auto-queue was skipped because subtitle-only mode does not support playlist batches.".to_owned()
+        return if result.auto_queue_skipped_for_individual_options {
+            "Playlist checked. No new entries were found. Auto-queue was skipped because the current options require individual media URLs.".to_owned()
         } else {
             "Playlist checked. No new entries were found.".to_owned()
         };
     }
-    if result.auto_queue_skipped_for_subtitle_mode {
+    if result.auto_queue_skipped_for_individual_options {
         return format!(
-            "Found {} new playlist {}. They remain in review because subtitle-only mode does not support playlist batches. Choose Video + audio, Video only, or Audio only to auto-queue future entries.",
+            "Found {} new playlist {}. They remain in review because the current options require individual media URLs. Clear the time range or change the download mode to auto-queue future entries.",
             result.new_entries,
             plural_word(result.new_entries, "entry", "entries")
         );
@@ -798,13 +801,16 @@ async fn perform_playlist_subscription_check(
     let entries =
         playlist_subscription_entry_inputs(&metadata.source, &metadata.subscription_entries);
     let check_time = now();
-    let mut auto_queue_skipped_for_subtitle_mode = false;
+    let mut auto_queue_skipped_for_individual_options = false;
     let queue_items = if subscription.auto_queue_new_entries {
         let presets = *current_download_presets
             .lock()
             .map_err(|_| anyhow::anyhow!("current New Download choices are unavailable"))?;
-        if presets.mode == DownloadMode::SubtitlesOnly {
-            auto_queue_skipped_for_subtitle_mode = true;
+        if presets.mode == DownloadMode::SubtitlesOnly
+            || presets.range_start_seconds.is_some()
+            || presets.range_end_seconds.is_some()
+        {
+            auto_queue_skipped_for_individual_options = true;
             Vec::new()
         } else {
             let fallback_directory =
@@ -852,7 +858,7 @@ async fn perform_playlist_subscription_check(
         !shutdown_started.load(Ordering::Acquire),
         "Playlist check stopped because Yt Save is preparing to close or update."
     );
-    let (new_entries, auto_queued_entries) = if auto_queue_skipped_for_subtitle_mode {
+    let (new_entries, auto_queued_entries) = if auto_queue_skipped_for_individual_options {
         let new_entries = store
             .record_playlist_subscription_check(
                 subscription_id.to_owned(),
@@ -878,7 +884,7 @@ async fn perform_playlist_subscription_check(
     Ok(PlaylistSubscriptionCheckResult {
         new_entries,
         auto_queued_entries,
-        auto_queue_skipped_for_subtitle_mode,
+        auto_queue_skipped_for_individual_options,
     })
 }
 
@@ -945,7 +951,7 @@ async fn run_playlist_subscription_scheduler(
                     auto_queued_entries =
                         auto_queued_entries.saturating_add(result.auto_queued_entries);
                     auto_queue_skipped_count +=
-                        usize::from(result.auto_queue_skipped_for_subtitle_mode);
+                        usize::from(result.auto_queue_skipped_for_individual_options);
                 }
                 Err(error) => {
                     if shutdown_started.load(Ordering::Acquire) {
@@ -985,7 +991,7 @@ async fn run_playlist_subscription_scheduler(
             }
             if auto_queue_skipped_count > 0 {
                 message.push_str(&format!(
-                    " Auto-queue was skipped for {auto_queue_skipped_count} playlist {} because subtitle-only mode does not support playlist batches; new entries remain in review.",
+                    " Auto-queue was skipped for {auto_queue_skipped_count} playlist {} because the current options require individual media URLs; new entries remain in review.",
                     plural_word(auto_queue_skipped_count, "subscription", "subscriptions")
                 ));
             } else if auto_queued_entries == 0 {
@@ -1041,10 +1047,8 @@ pub fn run() -> Result<()> {
     }
     std::fs::create_dir_all(&paths.downloads)
         .with_context(|| format!("create download directory {}", paths.downloads.display()))?;
-    let (store, mut startup_restore_notice) = Store::open_with_pending_restore(
-        paths.database.clone(),
-        paths.data_local.join("restore"),
-    )?;
+    let (store, mut startup_restore_notice) =
+        Store::open_with_pending_restore(paths.database.clone(), paths.data_local.join("restore"))?;
     if let Some(notice) = startup_restore_notice.as_deref() {
         info!(notice = %notice, "database restore startup status");
     }
@@ -1056,6 +1060,14 @@ pub fn run() -> Result<()> {
         .thread_name("yt-save-worker")
         .build()
         .context("create background runtime")?;
+    if let Err(error) = backup::apply_staged_configuration(&store, &paths.data_local, &runtime) {
+        error!(%error, "apply staged portable configuration");
+        let notice = "The pending portable configuration could not be applied. It remains in the application data folder as pending-configuration.json.";
+        startup_restore_notice = Some(match startup_restore_notice.take() {
+            Some(existing) => format!("{existing} {notice}"),
+            None => notice.to_owned(),
+        });
+    }
     #[cfg(windows)]
     runtime.spawn(run_cookie_lease_sweeper(cookie_store.clone()));
     let user_engine_directory = DependencyPaths::user_yt_dlp_directory()?;
@@ -1093,9 +1105,8 @@ pub fn run() -> Result<()> {
     let group_downloads_by_site = runtime.block_on(store.load_group_downloads_by_site())?;
     let current_download_presets = Arc::new(Mutex::new(download_presets));
     let current_filename_template = Arc::new(Mutex::new(filename_template.clone()));
-    let saved_download_presets = runtime
-        .block_on(store.load_saved_download_presets())
-        .unwrap_or_else(|error| {
+    let saved_download_presets =
+        runtime.block_on(store.load_saved_download_presets()).unwrap_or_else(|error| {
             error!(%error, "load saved download presets; continuing with no saved presets");
             Vec::new()
         });
@@ -1144,6 +1155,8 @@ pub fn run() -> Result<()> {
     window.set_collision_policy(collision_policy_label(download_presets.collision_policy).into());
     window.set_video_codec(video_codec_label(download_presets.video_codec).into());
     window.set_video_container(video_container_label(download_presets.video_container).into());
+    window.set_range_start(time_range_label(download_presets.range_start_seconds).into());
+    window.set_range_end(time_range_label(download_presets.range_end_seconds).into());
     window.set_skip_duplicate_media(runtime.block_on(store.load_skip_duplicate_media())?);
     window.set_organize_media_folders(organize_media_folders);
     window.set_group_downloads_by_site(group_downloads_by_site);
@@ -1546,6 +1559,7 @@ pub fn run() -> Result<()> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak.upgrade() {
                             window.set_analyzed_title(SharedString::default());
+                            window.set_analyzed_copy_text(SharedString::default());
                             window.set_analyzed_details(SharedString::default());
                             window.set_analyzed_description(SharedString::default());
                             window.set_analyzed_chapters(SharedString::default());
@@ -1579,6 +1593,7 @@ pub fn run() -> Result<()> {
                         continue;
                     }
                     let metadata = *metadata;
+                    let copy_text = metadata_copy::format_media_information(&metadata);
                     let format_choices = media_format_choice_labels(&metadata.formats, selection_mode);
                     let format_choice_mode = selection_mode.as_database_value().to_owned();
                     let format_choice_source_url = source_url.clone();
@@ -1689,6 +1704,7 @@ pub fn run() -> Result<()> {
                     let _ = slint::invoke_from_event_loop(move || {
                         if let Some(window) = weak.upgrade() {
                             window.set_analyzed_title(title.into());
+                            window.set_analyzed_copy_text(copy_text.into());
                             window.set_analyzed_details(details.into());
                             window.set_analyzed_description(description.into());
                             window.set_analyzed_chapters(chapters.into());
@@ -1895,6 +1911,27 @@ pub fn run() -> Result<()> {
                             format!("Could not stop clipboard monitoring: {error}").into(),
                         );
                     }
+                }
+            }
+        }
+    });
+
+    let copy_information_window = window.as_weak();
+    window.on_copy_media_information_requested(move || {
+        if let Some(window) = copy_information_window.upgrade() {
+            let text = window.get_analyzed_copy_text();
+            if text.is_empty() {
+                return;
+            }
+            match metadata_copy::copy_text_to_clipboard(text.as_str()) {
+                Ok(()) => {
+                    window.set_status_message("Media information copied to the clipboard.".into())
+                }
+                Err(error) => {
+                    error!(%error, "copy media information to clipboard");
+                    window.set_status_message(
+                        format!("Could not copy media information: {error}").into(),
+                    );
                 }
             }
         }
@@ -3212,6 +3249,10 @@ pub fn run() -> Result<()> {
     let queue_subscription_dispatch_gate = update_dispatch_gate.clone();
     let queue_subscription_shutdown = shutdown_started.clone();
     window.on_playlist_subscription_queue_selected_requested(move || {
+        if !time_range_is_applied(&queue_subscription_window, &queue_subscription_presets) {
+            let _ = queue_subscription_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
+            return;
+        }
         if queue_subscription_shutdown.load(Ordering::Acquire) {
             let _ = queue_subscription_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -3311,6 +3352,12 @@ pub fn run() -> Result<()> {
             presets.collision_policy = current.collision_policy;
             presets.video_codec = current.video_codec;
             presets.video_container = current.video_container;
+            presets.range_start_seconds = current.range_start_seconds;
+            presets.range_end_seconds = current.range_end_seconds;
+        }
+        if presets.range_start_seconds.is_some() || presets.range_end_seconds.is_some() {
+            let _ = queue_subscription_events.send(UiEvent::Status("Clear the time range before queueing playlist entries.".to_owned()));
+            return;
         }
         if metadata_only {
             presets.mode = DownloadMode::MetadataOnly;
@@ -3377,6 +3424,8 @@ pub fn run() -> Result<()> {
                     record.collision_policy = presets.collision_policy;
                     record.video_codec = presets.video_codec;
                     record.video_container = presets.video_container;
+                    record.range_start_seconds = presets.range_start_seconds;
+                    record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
                     record.audio_format = presets.audio_format;
                     record.audio_quality = presets.audio_quality;
@@ -3464,6 +3513,10 @@ pub fn run() -> Result<()> {
     let enqueue_filename_template = current_filename_template.clone();
     let enqueue_presets = current_download_presets.clone();
     window.on_enqueue_requested(move |submitted_url| {
+        if !time_range_is_applied(&enqueue_window, &enqueue_presets) {
+            let _ = queue_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
+            return;
+        }
         if enqueue_shutdown_started.load(Ordering::Acquire) {
             let _ =
                 queue_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -3581,6 +3634,8 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.range_start_seconds = current.range_start_seconds;
+            download_presets.range_end_seconds = current.range_end_seconds;
         }
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
@@ -3589,9 +3644,17 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
+            && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
+        {
+            let _ = queue_events.send(UiEvent::Status("Clear the time range for sidecar downloads.".to_owned()));
+            return;
+        }
         record.collision_policy = download_presets.collision_policy;
         record.video_codec = download_presets.video_codec;
         record.video_container = download_presets.video_container;
+        record.range_start_seconds = download_presets.range_start_seconds;
+        record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
         let selected_format_id = match selected_format_id_from_ui(
             &selected_exact_format,
@@ -3630,7 +3693,9 @@ pub fn run() -> Result<()> {
         queue_handle.spawn(async move {
             match inspector.inspect(&inspection_url).await {
                 Ok(metadata) if metadata.is_playlist => {
-                    let playlist_message = if record.download_mode == DownloadMode::SubtitlesOnly {
+                    let playlist_message = if record.range_start_seconds.is_some() || record.range_end_seconds.is_some() {
+                        "This URL contains a playlist. Clear the time range to queue playlist entries, or use an individual media URL."
+                    } else if record.download_mode == DownloadMode::SubtitlesOnly {
                         "Subtitle-only downloads support one media URL at a time. Choose a single video or audio URL."
                     } else {
                         "This URL contains a playlist. Review its entries and select what to queue."
@@ -3645,7 +3710,9 @@ pub fn run() -> Result<()> {
                         });
                         let _ = events.send(UiEvent::Status(playlist_message.to_owned()));
                     } else {
-                        let stale_message = if record.download_mode == DownloadMode::SubtitlesOnly {
+                        let stale_message = if record.range_start_seconds.is_some() || record.range_end_seconds.is_some() {
+                            "This link contains a playlist. Time ranges require an individual media URL."
+                        } else if record.download_mode == DownloadMode::SubtitlesOnly {
                             "This link contains a playlist. Subtitle-only downloads support one media URL at a time."
                         } else {
                             "This link contains a playlist. Analyze it again to review its entries before queueing."
@@ -3780,6 +3847,10 @@ pub fn run() -> Result<()> {
     let batch_in_progress = Arc::new(AtomicBool::new(false));
     let batch_in_progress_handler = batch_in_progress.clone();
     window.on_enqueue_batch_requested(move |submitted_urls| {
+        if !time_range_is_applied(&batch_window, &batch_presets) {
+            let _ = batch_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
+            return;
+        }
         if batch_shutdown.load(Ordering::Acquire) {
             let _ =
                 batch_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -3879,6 +3950,8 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.range_start_seconds = current.range_start_seconds;
+            download_presets.range_end_seconds = current.range_end_seconds;
         }
         if subtitle_only {
             download_presets.mode = DownloadMode::SubtitlesOnly;
@@ -3886,6 +3959,12 @@ pub fn run() -> Result<()> {
             download_presets.mode = DownloadMode::MetadataOnly;
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
+        }
+        if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
+            && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
+        {
+            let _ = batch_events.send(UiEvent::Status("Clear the time range for sidecar downloads.".to_owned()));
+            return;
         }
         let subtitle_format =
             SubtitleFormat::from_database_value(&selected_subtitle_format).unwrap_or_default();
@@ -4239,6 +4318,10 @@ pub fn run() -> Result<()> {
     let selected_filename_template_state = current_filename_template.clone();
     let selected_presets = current_download_presets.clone();
     window.on_enqueue_selected_playlist_entries_requested(move || {
+        if !time_range_is_applied(&selected_queue_window, &selected_presets) {
+            let _ = selected_queue_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
+            return;
+        }
         if selected_shutdown_started.load(Ordering::Acquire) {
             let _ = selected_queue_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -4338,6 +4421,12 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.range_start_seconds = current.range_start_seconds;
+            download_presets.range_end_seconds = current.range_end_seconds;
+        }
+        if download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some() {
+            let _ = selected_queue_events.send(UiEvent::Status("Clear the time range before queueing playlist entries.".to_owned()));
+            return;
         }
         if metadata_only {
             download_presets.mode = DownloadMode::MetadataOnly;
@@ -4411,6 +4500,8 @@ pub fn run() -> Result<()> {
                 record.collision_policy = download_presets.collision_policy;
                 record.video_codec = download_presets.video_codec;
                 record.video_container = download_presets.video_container;
+                record.range_start_seconds = download_presets.range_start_seconds;
+                record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
                 record.audio_format = download_presets.audio_format;
                 record.audio_quality = download_presets.audio_quality;
@@ -4767,6 +4858,54 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let range_state = presets_state.clone();
+    let range_generation = presets_generation.clone();
+    let range_lock = presets_write_lock.clone();
+    let range_store = presets_store.clone();
+    let range_events = presets_events.clone();
+    let range_handle = presets_handle.clone();
+    window.on_time_range_save_requested(move |start, end| {
+        let parsed = parse_time_range_fields(start.as_str(), end.as_str());
+        let (start, end) = match parsed {
+            Ok(range) => range,
+            Err(message) => {
+                let _ = range_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        let current = match range_state.lock() {
+            Ok(mut current) => {
+                current.range_start_seconds = start;
+                current.range_end_seconds = end;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
+        };
+        let generation_state = range_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = range_lock.clone();
+        let store = range_store.clone();
+        let events = range_events.clone();
+        range_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save time range");
+                let _ =
+                    events.send(UiEvent::Status(format!("Could not save the time range: {error}")));
+            } else {
+                let _ =
+                    events.send(UiEvent::Status("Time range saved for new downloads.".to_owned()));
+            }
+        });
+    });
+    let apply_presets_generation = presets_generation.clone();
+    let apply_presets_write_lock = presets_write_lock.clone();
     let duplicate_store = store.clone();
     let duplicate_events = events_tx.clone();
     let duplicate_handle = handle.clone();
@@ -4780,10 +4919,13 @@ pub fn run() -> Result<()> {
         let events = duplicate_events.clone();
         duplicate_handle.spawn(async move {
             let _guard = lock.lock().await;
-            if generation_state.load(Ordering::Acquire) != generation { return; }
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Err(error) = store.set_skip_duplicate_media(enabled, now()).await {
                 error!(%error, "save duplicate media setting");
-                let _ = events.send(UiEvent::Status(format!("Could not save duplicate detection: {error}")));
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not save duplicate detection: {error}")));
             }
         });
     });
@@ -4794,7 +4936,9 @@ pub fn run() -> Result<()> {
     let collision_events = presets_events.clone();
     let collision_handle = presets_handle.clone();
     window.on_collision_policy_changed(move |value| {
-        let Some(policy) = collision_policy_from_label(value.as_str()) else { return; };
+        let Some(policy) = collision_policy_from_label(value.as_str()) else {
+            return;
+        };
         let current = match collision_state.lock() {
             Ok(mut current) => {
                 current.collision_policy = policy;
@@ -4812,7 +4956,9 @@ pub fn run() -> Result<()> {
         let events = collision_events.clone();
         collision_handle.spawn(async move {
             let _guard = write_lock.lock().await;
-            if generation_state.load(Ordering::Acquire) != generation { return; }
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Err(error) = store.set_download_presets(current, now()).await {
                 error!(%error, "save file collision policy");
                 let _ = events.send(UiEvent::Status(format!(
@@ -4828,11 +4974,22 @@ pub fn run() -> Result<()> {
     let video_events = presets_events.clone();
     let video_handle = presets_handle.clone();
     window.on_video_output_preferences_changed(move |codec, container| {
-        let Some(codec) = video_codec_from_label(codec.as_str()) else { return; };
-        let Some(container) = video_container_from_label(container.as_str()) else { return; };
+        let Some(codec) = video_codec_from_label(codec.as_str()) else {
+            return;
+        };
+        let Some(container) = video_container_from_label(container.as_str()) else {
+            return;
+        };
         let current = match video_state.lock() {
-            Ok(mut current) => { current.video_codec = codec; current.video_container = container; *current }
-            Err(_) => { error!("current New Download choices are unavailable"); return; }
+            Ok(mut current) => {
+                current.video_codec = codec;
+                current.video_container = container;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
         };
         let generation_state = video_generation.clone();
         let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
@@ -4841,10 +4998,14 @@ pub fn run() -> Result<()> {
         let events = video_events.clone();
         video_handle.spawn(async move {
             let _guard = lock.lock().await;
-            if generation_state.load(Ordering::Acquire) != generation { return; }
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Err(error) = store.set_download_presets(current, now()).await {
                 error!(%error, "save video output preferences");
-                let _ = events.send(UiEvent::Status(format!("Could not save video output preferences: {error}")));
+                let _ = events.send(UiEvent::Status(format!(
+                    "Could not save video output preferences: {error}"
+                )));
             }
         });
     });
@@ -4873,6 +5034,8 @@ pub fn run() -> Result<()> {
                     presets.collision_policy = current.collision_policy;
                     presets.video_codec = current.video_codec;
                     presets.video_container = current.video_container;
+                    presets.range_start_seconds = current.range_start_seconds;
+                    presets.range_end_seconds = current.range_end_seconds;
                     *current = presets;
                 }
                 Err(_) => {
@@ -4916,6 +5079,8 @@ pub fn run() -> Result<()> {
     let filename_template_window = window.as_weak();
     let filename_template_generation = Arc::new(AtomicU64::new(0));
     let filename_template_write_lock = Arc::new(AsyncMutex::new(()));
+    let apply_template_generation = filename_template_generation.clone();
+    let apply_template_write_lock = filename_template_write_lock.clone();
     window.on_filename_template_save_requested(move |value| {
         let template = match normalize_filename_template(value.as_str()) {
             Ok(template) => template,
@@ -4940,6 +5105,7 @@ pub fn run() -> Result<()> {
         let store = filename_template_store.clone();
         let events = filename_template_events.clone();
         let weak_window = filename_template_window.clone();
+        let ui_generation = generation_state.clone();
         filename_template_handle.spawn(async move {
             let _write_guard = write_lock.lock().await;
             if generation_state.load(Ordering::Acquire) != generation {
@@ -4957,7 +5123,9 @@ pub fn run() -> Result<()> {
                     .to_owned(),
             ));
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak_window.upgrade() {
+                if ui_generation.load(Ordering::Acquire) == generation
+                    && let Some(window) = weak_window.upgrade()
+                {
                     window.set_filename_template(template.into());
                 }
             });
@@ -4969,10 +5137,12 @@ pub fn run() -> Result<()> {
     let organization_handle = handle.clone();
     let organization_generation = Arc::new(AtomicU64::new(0));
     let organization_write_lock = Arc::new(AsyncMutex::new(()));
+    let manual_organization_generation = organization_generation.clone();
+    let manual_organization_write_lock = organization_write_lock.clone();
     window.on_media_organization_changed(move |enabled| {
-        let generation_state = organization_generation.clone();
+        let generation_state = manual_organization_generation.clone();
         let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
-        let write_lock = organization_write_lock.clone();
+        let write_lock = manual_organization_write_lock.clone();
         let store = organization_store.clone();
         let events = organization_events.clone();
         organization_handle.spawn(async move {
@@ -4994,10 +5164,12 @@ pub fn run() -> Result<()> {
     let site_organization_handle = handle.clone();
     let site_organization_generation = Arc::new(AtomicU64::new(0));
     let site_organization_write_lock = Arc::new(AsyncMutex::new(()));
+    let manual_site_generation = site_organization_generation.clone();
+    let manual_site_write_lock = site_organization_write_lock.clone();
     window.on_group_downloads_by_site_changed(move |enabled| {
-        let generation_state = site_organization_generation.clone();
+        let generation_state = manual_site_generation.clone();
         let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
-        let write_lock = site_organization_write_lock.clone();
+        let write_lock = manual_site_write_lock.clone();
         let store = site_organization_store.clone();
         let events = site_organization_events.clone();
         site_organization_handle.spawn(async move {
@@ -5021,7 +5193,14 @@ pub fn run() -> Result<()> {
     let save_named_presets_events = events_tx.clone();
     let save_named_presets_window = window.as_weak();
     window.on_save_saved_download_preset_requested(
-        move |name, subtitle_languages, subtitle_format, include_auto_subtitles, download_directory, filename_template| {
+        move |name,
+              subtitle_languages,
+              subtitle_format,
+              include_auto_subtitles,
+              download_directory,
+              filename_template,
+              organize_media_folders,
+              group_downloads_by_site| {
             let presets = match save_named_presets_current.lock() {
                 Ok(presets) => *presets,
                 Err(_) => {
@@ -5044,6 +5223,8 @@ pub fn run() -> Result<()> {
                         include_auto_subtitles,
                         download_directory.to_string(),
                         filename_template.to_string(),
+                        organize_media_folders,
+                        group_downloads_by_site,
                         now(),
                     )
                     .await
@@ -5069,8 +5250,11 @@ pub fn run() -> Result<()> {
                                         .collect::<Vec<_>>(),
                                 ));
                                 window.set_saved_download_preset_names(model);
-                                window.set_saved_download_preset_selection(selected_name_for_ui.into());
-                                window.set_saved_download_preset_name_input(SharedString::default());
+                                window.set_saved_download_preset_selection(
+                                    selected_name_for_ui.into(),
+                                );
+                                window
+                                    .set_saved_download_preset_name_input(SharedString::default());
                             }
                         });
                         let _ = events.send(UiEvent::Status(format!(
@@ -5089,6 +5273,10 @@ pub fn run() -> Result<()> {
     );
 
     let apply_named_presets_state = saved_download_presets_state.clone();
+    let directory_generation = Arc::new(AtomicU64::new(0));
+    let directory_write_lock = Arc::new(AsyncMutex::new(()));
+    let apply_directory_generation = directory_generation.clone();
+    let apply_directory_lock = directory_write_lock.clone();
     let apply_named_presets_current = current_download_presets.clone();
     let apply_named_presets_guard = applying_named_download_preset.clone();
     let apply_named_presets_store = store.clone();
@@ -5097,10 +5285,7 @@ pub fn run() -> Result<()> {
     let apply_named_presets_window = window.as_weak();
     window.on_apply_saved_download_preset_requested(move |name| {
         let preset = match apply_named_presets_state.lock() {
-            Ok(saved) => saved
-                .iter()
-                .find(|preset| preset.name == name.as_str())
-                .cloned(),
+            Ok(saved) => saved.iter().find(|preset| preset.name == name.as_str()).cloned(),
             Err(_) => {
                 error!("saved download presets are unavailable");
                 None
@@ -5115,80 +5300,119 @@ pub fn run() -> Result<()> {
         if let Ok(mut current) = apply_named_presets_current.lock() {
             *current = preset.presets;
         }
+        let Some(window) = apply_named_presets_window.upgrade() else {
+            return;
+        };
+        let folder_preferences = (
+            preset.organize_media_folders.unwrap_or_else(|| window.get_organize_media_folders()),
+            preset.group_downloads_by_site.unwrap_or_else(|| window.get_group_downloads_by_site()),
+        );
+        let destination = validate_download_directory(Path::new(&preset.download_directory))
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned());
+        let destination_error = destination.is_none().then(|| {
+            "The saved destination is unavailable; the current folder was kept.".to_owned()
+        });
+        if let Ok(mut current) = current_filename_template.lock() {
+            *current = preset.filename_template.clone();
+        }
+        apply_named_presets_guard.store(true, Ordering::Release);
+        window.set_organize_media_folders(folder_preferences.0);
+        window.set_group_downloads_by_site(folder_preferences.1);
+        window.set_filename_template(preset.filename_template.clone().into());
+        window.set_audio_only(preset.presets.mode == DownloadMode::AudioOnly);
+        window.set_video_only(preset.presets.mode == DownloadMode::VideoOnly);
+        window.set_subtitle_only(preset.presets.mode == DownloadMode::SubtitlesOnly);
+        window.set_metadata_only(preset.presets.mode == DownloadMode::MetadataOnly);
+        window.set_thumbnail_only(preset.presets.mode == DownloadMode::ThumbnailOnly);
+        window.set_collision_policy(collision_policy_label(preset.presets.collision_policy).into());
+        window.set_video_codec(video_codec_label(preset.presets.video_codec).into());
+        window.set_video_container(video_container_label(preset.presets.video_container).into());
+        window.set_range_start(time_range_label(preset.presets.range_start_seconds).into());
+        window.set_range_end(time_range_label(preset.presets.range_end_seconds).into());
+        window.set_audio_format(preset.presets.audio_format.as_database_value().into());
+        window.set_audio_quality(preset.presets.audio_quality.as_database_value().into());
+        window.set_video_quality(preset.presets.video_quality.label().into());
+        window.set_download_speed_limit(
+            download_speed_limit_label(preset.presets.download_speed_limit_bytes_per_second).into(),
+        );
+        window.set_subtitle_languages(preset.subtitle_languages.clone().into());
+        window.set_subtitle_format(preset.subtitle_format.as_database_value().into());
+        window.set_include_auto_subtitles(preset.include_auto_subtitles);
+        if let Some(directory) = destination.as_ref() {
+            window.set_download_directory(directory.clone().into());
+        }
+        window.set_saved_download_preset_selection(preset.name.clone().into());
+        apply_named_presets_guard.store(false, Ordering::Release);
+        let preset_gen = apply_presets_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let template_gen = apply_template_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let organization_gen = organization_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let site_gen = site_organization_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let directory_gen = apply_directory_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let directory_generation = apply_directory_generation.clone();
+        let directory_lock = apply_directory_lock.clone();
+        let preset_generation = apply_presets_generation.clone();
+        let preset_lock = apply_presets_write_lock.clone();
+        let template_generation = apply_template_generation.clone();
+        let template_lock = apply_template_write_lock.clone();
+        let organization_generation = organization_generation.clone();
+        let organization_lock = organization_write_lock.clone();
+        let site_generation = site_organization_generation.clone();
+        let site_lock = site_organization_write_lock.clone();
         let store = apply_named_presets_store.clone();
         let events = apply_named_presets_events.clone();
-        let weak_window = apply_named_presets_window.clone();
-        let applying = apply_named_presets_guard.clone();
-        let template_state = current_filename_template.clone();
         apply_named_presets_handle.spawn(async move {
-            let destination = validate_download_directory(Path::new(&preset.download_directory))
-                .ok()
-                .map(|path| path.to_string_lossy().into_owned());
-            let destination_error = if destination.is_none() {
-                Some("The saved destination is unavailable; the current folder was kept.".to_owned())
-            } else {
-                None
-            };
             let mut persistence_error = None;
-            if let Ok(mut current) = template_state.lock() {
-                *current = preset.filename_template.clone();
-            }
-            if let Err(error) = store.set_filename_template(preset.filename_template.clone(), now()).await {
-                error!(%error, "persist applied preset output pattern");
-                persistence_error = Some(error.to_string());
-            }
-            if let Err(error) = store.set_download_presets(preset.presets, now()).await {
-                error!(%error, "persist applied named download preset");
-                persistence_error = Some(error.to_string());
-            }
-            if let Some(directory) = destination.as_ref()
-                && let Err(error) = store.set_default_download_directory(directory.clone(), now()).await
             {
-                error!(%error, "persist named preset destination");
-                persistence_error = Some(error.to_string());
-            }
-            let model_values = preset.clone();
-            let selected_name = preset.name.clone();
-            let weak_window_for_update = weak_window.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak_window_for_update.upgrade() {
-                    applying.store(true, Ordering::Release);
-                    window.set_filename_template(model_values.filename_template.into());
-                    window.set_audio_only(model_values.presets.mode == DownloadMode::AudioOnly);
-                    window.set_video_only(model_values.presets.mode == DownloadMode::VideoOnly);
-                    window.set_subtitle_only(
-                        model_values.presets.mode == DownloadMode::SubtitlesOnly,
-                    );
-                    window.set_metadata_only(
-                        model_values.presets.mode == DownloadMode::MetadataOnly,
-                    );
-                    window.set_thumbnail_only(
-                        model_values.presets.mode == DownloadMode::ThumbnailOnly,
-                    );
-                    window.set_collision_policy(collision_policy_label(model_values.presets.collision_policy).into());
-                    window.set_video_codec(video_codec_label(model_values.presets.video_codec).into());
-                    window.set_video_container(video_container_label(model_values.presets.video_container).into());
-                    window.set_audio_format(model_values.presets.audio_format.as_database_value().into());
-                    window.set_audio_quality(model_values.presets.audio_quality.as_database_value().into());
-                    window.set_video_quality(model_values.presets.video_quality.label().into());
-                    window.set_download_speed_limit(
-                        download_speed_limit_label(
-                            model_values.presets.download_speed_limit_bytes_per_second,
-                        )
-                        .into(),
-                    );
-                    window.set_subtitle_languages(model_values.subtitle_languages.into());
-                    window.set_subtitle_format(
-                        model_values.subtitle_format.as_database_value().into(),
-                    );
-                    window.set_include_auto_subtitles(model_values.include_auto_subtitles);
-                    if let Some(directory) = destination {
-                        window.set_download_directory(directory.into());
-                    }
-                    window.set_saved_download_preset_selection(selected_name.into());
-                    applying.store(false, Ordering::Release);
+                let _guard = organization_lock.lock().await;
+                if organization_generation.load(Ordering::Acquire) == organization_gen
+                    && let Err(error) =
+                        store.set_organize_media_folders(folder_preferences.0, now()).await
+                {
+                    error!(%error, "persist preset media folders");
+                    persistence_error = Some(error.to_string());
                 }
-            });
+            }
+            {
+                let _guard = site_lock.lock().await;
+                if site_generation.load(Ordering::Acquire) == site_gen
+                    && let Err(error) =
+                        store.set_group_downloads_by_site(folder_preferences.1, now()).await
+                {
+                    error!(%error, "persist preset site folders");
+                    persistence_error = Some(error.to_string());
+                }
+            }
+            {
+                let _guard = template_lock.lock().await;
+                if template_generation.load(Ordering::Acquire) == template_gen
+                    && let Err(error) =
+                        store.set_filename_template(preset.filename_template.clone(), now()).await
+                {
+                    error!(%error, "persist applied preset output pattern");
+                    persistence_error = Some(error.to_string());
+                }
+            }
+            {
+                let _guard = preset_lock.lock().await;
+                if preset_generation.load(Ordering::Acquire) == preset_gen
+                    && let Err(error) = store.set_download_presets(preset.presets, now()).await
+                {
+                    error!(%error, "persist applied named download preset");
+                    persistence_error = Some(error.to_string());
+                }
+            }
+            {
+                let _guard = directory_lock.lock().await;
+                if directory_generation.load(Ordering::Acquire) == directory_gen
+                    && let Some(directory) = destination.as_ref()
+                    && let Err(error) =
+                        store.set_default_download_directory(directory.clone(), now()).await
+                {
+                    error!(%error, "persist named preset destination");
+                    persistence_error = Some(error.to_string());
+                }
+            }
             let message = if let Some(error) = persistence_error {
                 format!(
                     "Applied ‘{}’ for this session, but could not save all defaults: {error}",
@@ -5446,13 +5670,13 @@ pub fn run() -> Result<()> {
                 .and_then(|()| open_folder(&folder));
             match result {
                 Ok(()) => {
-                    let _ = events.send(UiEvent::Status("Opened the application logs folder.".to_owned()));
+                    let _ = events
+                        .send(UiEvent::Status("Opened the application logs folder.".to_owned()));
                 }
                 Err(error) => {
                     error!(%error, log_folder = %folder.display(), "open application logs folder");
-                    let _ = events.send(UiEvent::Status(format!(
-                        "Could not open application logs: {error}"
-                    )));
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not open application logs: {error}")));
                 }
             }
         });
@@ -5462,11 +5686,15 @@ pub fn run() -> Result<()> {
     let choose_events = events_tx.clone();
     let choose_window = window.as_weak();
     let choose_handle = handle.clone();
+    let choose_directory_generation = directory_generation.clone();
+    let choose_directory_lock = directory_write_lock.clone();
     window.on_choose_download_directory_requested(move || {
         let store = choose_store.clone();
         let events = choose_events.clone();
         let weak_window = choose_window.clone();
         let handle = choose_handle.clone();
+        let directory_generation = choose_directory_generation.clone();
+        let directory_lock = choose_directory_lock.clone();
         let _ = events.send(UiEvent::Status("Choose an existing save folder…".to_owned()));
         handle.spawn(async move {
             let selected = match tokio::task::spawn_blocking(pick_download_directory).await {
@@ -5506,6 +5734,11 @@ pub fn run() -> Result<()> {
                     }
                 };
             let directory = selected.to_string_lossy().into_owned();
+            let generation = directory_generation.fetch_add(1, Ordering::AcqRel) + 1;
+            let _directory_guard = directory_lock.lock().await;
+            if directory_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             if let Err(error) = store.set_default_download_directory(directory.clone(), now()).await
             {
                 let _ = events
@@ -5514,7 +5747,9 @@ pub fn run() -> Result<()> {
             }
             let weak = weak_window.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(window) = weak.upgrade() {
+                if directory_generation.load(Ordering::Acquire) == generation
+                    && let Some(window) = weak.upgrade()
+                {
                     window.set_download_directory(directory.into());
                 }
             });
@@ -5674,6 +5909,7 @@ pub fn run() -> Result<()> {
         &window,
         store.clone(),
         paths.data_local.join("restore"),
+        paths.data_local.clone(),
         handle.clone(),
         events_tx.clone(),
     );
@@ -5863,6 +6099,48 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let annotations_store = store.clone();
+    let annotations_events = events_tx.clone();
+    let annotations_handle = handle.clone();
+    let annotations_window = window.as_weak();
+    window.on_library_annotations_save_requested(move |id, notes, tags| {
+        if annotations_window.upgrade().is_none_or(|window| !window.get_annotation_saving()) {
+            return;
+        }
+        let id = id.to_string();
+        let store = annotations_store.clone();
+        let events = annotations_events.clone();
+        let weak = annotations_window.clone();
+        annotations_handle.spawn(async move {
+            let result =
+                store.update_download_annotations(&id, notes.to_string(), tags.to_string()).await;
+            let saved = matches!(result, Ok(true));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    window.set_annotation_saving(false);
+                    if saved && window.get_annotation_id().as_str() == id {
+                        window.set_annotation_id(SharedString::default());
+                    }
+                }
+            });
+            match result {
+                Ok(true) => {
+                    let _ = events.send(UiEvent::Refresh);
+                    let _ = events.send(UiEvent::Status("Notes and tags saved.".to_owned()));
+                }
+                Ok(false) => {
+                    let _ =
+                        events.send(UiEvent::Status("This download no longer exists.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save download notes and tags");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save notes and tags: {error}")));
+                }
+            }
+        });
+    });
+
     let locate_store = store.clone();
     let locate_events = events_tx.clone();
     let locate_handle = handle.clone();
@@ -5894,8 +6172,10 @@ pub fn run() -> Result<()> {
                 }
             };
             if !has_supported_media_extension(&selected) {
-                let _ = events
-                    .send(UiEvent::Status("Choose a supported audio, video, subtitle, metadata, or image file.".to_owned()));
+                let _ = events.send(UiEvent::Status(
+                    "Choose a supported audio, video, subtitle, metadata, or image file."
+                        .to_owned(),
+                ));
                 return;
             }
             let canonical = match tokio::task::spawn_blocking(move || {
@@ -6537,16 +6817,23 @@ async fn run_download_job(
                 match store.find_duplicate_media(&active).await {
                     Ok(Some(duplicate)) if duplicate.status == "Completed" => {
                         active.status = "Skipped".to_owned();
-                        active.error = Some(format!("Skipped: matching media was already completed ({}).", duplicate.download_id));
+                        active.error = Some(format!(
+                            "Skipped: matching media was already completed ({}).",
+                            duplicate.download_id
+                        ));
                         active.updated_at = now();
                         if let Err(error) = store.finish_download(active).await {
                             error!(%error, "persist skipped duplicate download");
                         }
                         let _ = events.send(UiEvent::Refresh);
-                        let _ = events.send(UiEvent::Status("Skipped an item already in the media archive.".to_owned()));
+                        let _ = events.send(UiEvent::Status(
+                            "Skipped an item already in the media archive.".to_owned(),
+                        ));
                         return;
                     }
-                    Err(error) => warn!(%error, job_id = %active.id, "check playlist media archive"),
+                    Err(error) => {
+                        warn!(%error, job_id = %active.id, "check playlist media archive")
+                    }
                     _ => {}
                 }
             }
@@ -6675,6 +6962,7 @@ async fn run_download_job(
                     .with_filename_template(active.filename_template.clone())
                     .with_collision_policy(active.collision_policy, &active.id)
                     .with_video_output_preferences(active.video_codec, active.video_container)
+                    .with_time_range(active.range_start_seconds, active.range_end_seconds)
                     .with_subtitle_options(
                         active.subtitle_languages.clone(),
                         active.subtitle_format,
@@ -6746,7 +7034,8 @@ async fn run_download_job(
             Ok(next_run) => next_run,
             Err(error) => {
                 error!(%error, job_id = %final_record.id, "schedule next recurring download");
-                status_message.push_str(" The repeat could not be scheduled; check the application log.");
+                status_message
+                    .push_str(" The repeat could not be scheduled; check the application log.");
                 None
             }
         }
@@ -7063,6 +7352,8 @@ fn queued_batch_record(
     record.collision_policy = settings.presets.collision_policy;
     record.video_codec = settings.presets.video_codec;
     record.video_container = settings.presets.video_container;
+    record.range_start_seconds = settings.presets.range_start_seconds;
+    record.range_end_seconds = settings.presets.range_end_seconds;
     record.download_mode = settings.presets.mode;
     record.audio_format = settings.presets.audio_format;
     record.audio_quality = settings.presets.audio_quality;
@@ -7305,7 +7596,10 @@ fn row_view_with_queue_position(
         format!(
             "Starts {scheduled} local time · The app must be running{}",
             record.schedule_repeat_interval_seconds.map_or_else(String::new, |interval| {
-                format!(" · repeats {} after success", schedule_repeat_interval_label(Some(interval)))
+                format!(
+                    " · repeats {} after success",
+                    schedule_repeat_interval_label(Some(interval))
+                )
             })
         )
     } else if record.status == "Waiting for schedule" {
@@ -7328,7 +7622,9 @@ fn row_view_with_queue_position(
             record.downloaded_bytes,
             record.total_bytes,
         ) {
-            ("Failed" | "Canceled" | "Interrupted" | "Skipped", Some(error), _, _) => error.to_owned(),
+            ("Failed" | "Canceled" | "Interrupted" | "Skipped", Some(error), _, _) => {
+                error.to_owned()
+            }
             (_, _, Some(downloaded), Some(total)) => {
                 format!("{} of {}", format_bytes(Some(downloaded)), format_bytes(Some(total)))
             }
@@ -7444,7 +7740,10 @@ fn selected_format_id_from_ui(
     Ok(Some(format_id.to_owned()))
 }
 
-async fn filter_duplicate_records(store: &Store, records: Vec<DownloadRecord>) -> (Vec<DownloadRecord>, usize) {
+async fn filter_duplicate_records(
+    store: &Store,
+    records: Vec<DownloadRecord>,
+) -> (Vec<DownloadRecord>, usize) {
     if !store.load_skip_duplicate_media().await.unwrap_or(false) {
         return (records, 0);
     }
@@ -7456,25 +7755,77 @@ async fn filter_duplicate_records(store: &Store, records: Vec<DownloadRecord>) -
             continue;
         }
         let in_batch = record.media_id.as_deref().is_some_and(|id| {
-            retained.iter().any(|other| other.media_id.as_deref() == Some(id)
-                && other.source.eq_ignore_ascii_case(&record.source)
-                && other.url == record.url
-                && other.download_mode == record.download_mode
-                && other.audio_format == record.audio_format
-                && other.audio_quality == record.audio_quality
-                && other.video_quality == record.video_quality
-                && other.selected_format_id == record.selected_format_id
-                && other.subtitle_languages == record.subtitle_languages
-                && other.subtitle_format == record.subtitle_format
-                && other.include_auto_subtitles == record.include_auto_subtitles)
+            retained.iter().any(|other| {
+                other.media_id.as_deref() == Some(id)
+                    && other.source.eq_ignore_ascii_case(&record.source)
+                    && other.url == record.url
+                    && other.download_mode == record.download_mode
+                    && other.audio_format == record.audio_format
+                    && other.audio_quality == record.audio_quality
+                    && other.video_quality == record.video_quality
+                    && other.video_codec == record.video_codec
+                    && other.video_container == record.video_container
+                    && other.range_start_seconds == record.range_start_seconds
+                    && other.range_end_seconds == record.range_end_seconds
+                    && other.selected_format_id == record.selected_format_id
+                    && other.subtitle_languages == record.subtitle_languages
+                    && other.subtitle_format == record.subtitle_format
+                    && other.include_auto_subtitles == record.include_auto_subtitles
+            })
         });
         let stored = match store.find_duplicate_media(&record).await {
             Ok(value) => value.is_some(),
-            Err(error) => { warn!(%error, "check duplicate media"); false }
+            Err(error) => {
+                warn!(%error, "check duplicate media");
+                false
+            }
         };
-        if in_batch || stored { skipped += 1; } else { retained.push(record); }
+        if in_batch || stored {
+            skipped += 1;
+        } else {
+            retained.push(record);
+        }
     }
     (retained, skipped)
+}
+
+fn time_range_label(value: Option<f64>) -> String {
+    value.map(|seconds| seconds.to_string()).unwrap_or_default()
+}
+
+fn time_range_is_applied(
+    window: &slint::Weak<MainWindow>,
+    presets: &Mutex<DownloadPresets>,
+) -> bool {
+    let Some(window) = window.upgrade() else {
+        return false;
+    };
+    let Ok(presets) = presets.lock() else {
+        return false;
+    };
+    parse_time_range_fields(window.get_range_start().as_str(), window.get_range_end().as_str())
+        .is_ok_and(|(start, end)| {
+            start == presets.range_start_seconds && end == presets.range_end_seconds
+        })
+}
+
+fn parse_time_range_fields(
+    start: &str,
+    end: &str,
+) -> std::result::Result<(Option<f64>, Option<f64>), String> {
+    let parse = |value: &str| -> std::result::Result<Option<f64>, String> {
+        if value.trim().is_empty() {
+            return Ok(None);
+        }
+        value
+            .trim()
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| "Enter time values in seconds, or leave them blank.".to_owned())
+    };
+    let range = (parse(start)?, parse(end)?);
+    validate_time_range(range.0, range.1)?;
+    Ok(range)
 }
 
 fn video_codec_label(codec: VideoCodecPreference) -> &'static str {
@@ -7536,10 +7887,7 @@ fn collision_policy_from_label(label: &str) -> Option<FileCollisionPolicy> {
 
 fn saved_download_preset_model(presets: &[NamedDownloadPreset]) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(
-        presets
-            .iter()
-            .map(|preset| SharedString::from(preset.name.as_str()))
-            .collect::<Vec<_>>(),
+        presets.iter().map(|preset| SharedString::from(preset.name.as_str())).collect::<Vec<_>>(),
     ))
 }
 
@@ -7551,8 +7899,9 @@ async fn prepare_recurring_run_output_directory(record: &DownloadRecord) -> Resu
     let run_directory = base_directory.join("Scheduled Runs").join(&record.id);
     let directory_for_worker = run_directory.clone();
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&directory_for_worker)
-            .with_context(|| format!("create recurring download folder {}", directory_for_worker.display()))?;
+        std::fs::create_dir_all(&directory_for_worker).with_context(|| {
+            format!("create recurring download folder {}", directory_for_worker.display())
+        })?;
         Ok(run_directory)
     })
     .await
@@ -7588,12 +7937,13 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.audio_quality = completed.audio_quality;
     next.video_quality = completed.video_quality;
     next.selected_format_id = completed.selected_format_id.clone();
-    next.download_speed_limit_bytes_per_second =
-        completed.download_speed_limit_bytes_per_second;
+    next.download_speed_limit_bytes_per_second = completed.download_speed_limit_bytes_per_second;
     next.filename_template = completed.filename_template.clone();
     next.collision_policy = completed.collision_policy;
     next.video_codec = completed.video_codec;
     next.video_container = completed.video_container;
+    next.range_start_seconds = completed.range_start_seconds;
+    next.range_end_seconds = completed.range_end_seconds;
     next.download_directory = completed.download_directory.clone();
     next.title = completed.title.clone();
     next.source = completed.source.clone();

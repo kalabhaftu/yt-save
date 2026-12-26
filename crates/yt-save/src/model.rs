@@ -492,8 +492,12 @@ impl FileCollisionPolicy {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadPresets {
+    #[serde(default)]
+    pub range_start_seconds: Option<f64>,
+    #[serde(default)]
+    pub range_end_seconds: Option<f64>,
     #[serde(default)]
     pub video_codec: VideoCodecPreference,
     #[serde(default)]
@@ -508,7 +512,7 @@ pub struct DownloadPresets {
 }
 
 /// A user-named snapshot of the New Download controls.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NamedDownloadPreset {
     pub name: String,
     pub presets: DownloadPresets,
@@ -516,6 +520,11 @@ pub struct NamedDownloadPreset {
     pub subtitle_format: SubtitleFormat,
     pub include_auto_subtitles: bool,
     pub download_directory: String,
+    /// Legacy presets inherit the current global organization preference.
+    #[serde(default)]
+    pub organize_media_folders: Option<bool>,
+    #[serde(default)]
+    pub group_downloads_by_site: Option<bool>,
     #[serde(default = "default_filename_template")]
     pub filename_template: String,
 }
@@ -523,6 +532,38 @@ pub struct NamedDownloadPreset {
 pub const MAX_SAVED_DOWNLOAD_PRESETS: usize = 32;
 
 pub const DEFAULT_FILENAME_TEMPLATE: &str = "{title} [{id}]";
+
+/// Validate an optional media interval in seconds. An omitted start means zero
+/// and an omitted end means the end of the media.
+pub fn validate_time_range(start: Option<f64>, end: Option<f64>) -> Result<(), String> {
+    for value in [start, end].into_iter().flatten() {
+        if !value.is_finite() || !(0.0..=31_536_000.0).contains(&value) {
+            return Err(
+                "Time range values must be finite seconds between zero and one year.".to_owned()
+            );
+        }
+        if (value > 0.0 && (value * 1000.0).round() == 0.0)
+            || (value * 1000.0 - (value * 1000.0).round()).abs() > 0.00001
+        {
+            return Err("Time range values can have at most three decimal places.".to_owned());
+        }
+    }
+    if let Some(end) = end
+        && (end * 1000.0).round() <= (start.unwrap_or(0.0) * 1000.0).round()
+    {
+        return Err("The end time must be greater than the start time.".to_owned());
+    }
+    Ok(())
+}
+
+/// yt-dlp accepts decimal seconds without exponent notation.
+pub fn time_range_seconds(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let formatted = format!("{value:.3}");
+    formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
 fn default_filename_template() -> String {
     DEFAULT_FILENAME_TEMPLATE.to_owned()
 }
@@ -569,7 +610,9 @@ pub fn normalize_filename_template(value: &str) -> Result<String, String> {
                 && (stem.starts_with("COM") || stem.starts_with("LPT"))
                 && matches!(stem.as_bytes()[3], b'1'..=b'9'));
         if reserved {
-            return Err("Folder and filename components cannot use Windows device names.".to_owned());
+            return Err(
+                "Folder and filename components cannot use Windows device names.".to_owned()
+            );
         }
     }
 
@@ -701,6 +744,8 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            range_start_seconds: None,
+            range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
             video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
@@ -728,6 +773,8 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            range_start_seconds: None,
+            range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
             video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
@@ -1093,6 +1140,10 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    pub notes: String,
+    pub tags: String,
+    pub range_start_seconds: Option<f64>,
+    pub range_end_seconds: Option<f64>,
     pub video_codec: VideoCodecPreference,
     pub video_container: VideoContainer,
     pub collision_policy: FileCollisionPolicy,
@@ -1147,9 +1198,36 @@ pub struct DownloadRecord {
     pub updated_at: i64,
 }
 
+/// Normalize comma-separated tags for display and search.
+pub fn normalize_download_annotations(notes: &str, tags: &str) -> Result<(String, String), String> {
+    let notes = notes.trim().replace("\r\n", "\n");
+    if notes.chars().count() > 4000
+        || notes.chars().any(|c| c.is_control() && c != '\n' && c != '\t')
+    {
+        return Err("Notes can contain up to 4,000 characters and line breaks.".into());
+    }
+    let mut normalized: Vec<String> = Vec::new();
+    for tag in tags.split(',').map(str::trim).filter(|tag| !tag.is_empty()) {
+        if tag.chars().count() > 40 || tag.chars().any(char::is_control) {
+            return Err("Tags can contain up to 40 visible characters each.".into());
+        }
+        if !normalized.iter().any(|existing| existing.to_lowercase() == tag.to_lowercase()) {
+            normalized.push(tag.to_owned());
+        }
+        if normalized.len() > 20 {
+            return Err("Use up to 20 tags.".into());
+        }
+    }
+    Ok((notes, normalized.join(", ")))
+}
+
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            notes: String::new(),
+            tags: String::new(),
+            range_start_seconds: None,
+            range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
             video_container: VideoContainer::default(),
             collision_policy: FileCollisionPolicy::default(),
@@ -1508,12 +1586,16 @@ mod tests {
             ]
         });
         let selected = MediaMetadata::from_yt_dlp_json_for_playlist_item(
-            &playlist, "https://example.test/list", Some(2),
+            &playlist,
+            "https://example.test/list",
+            Some(2),
         );
         assert_eq!(selected.id, "two");
         assert_eq!(selected.source, "MediaSite");
         let fallback = MediaMetadata::from_yt_dlp_json_for_playlist_item(
-            &playlist, "https://example.test/list", Some(3),
+            &playlist,
+            "https://example.test/list",
+            Some(3),
         );
         assert_eq!(fallback.source, "PlaylistSite");
     }

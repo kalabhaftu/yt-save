@@ -714,6 +714,8 @@ async fn startup_requeues_saved_and_interrupted_downloads() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", Uuid::new_v4()));
     let store = Store::open(temp_dir.join("state.sqlite3")).unwrap();
     let saved_presets = DownloadPresets {
+        range_start_seconds: None,
+        range_end_seconds: None,
         video_codec: Default::default(),
         video_container: Default::default(),
         collision_policy: Default::default(),

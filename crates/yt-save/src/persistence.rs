@@ -11,9 +11,9 @@ use rusqlite::{
 use crate::{
     app_update::AppUpdateChannel,
     model::{
-        AudioFormat, AudioQuality, DownloadMode, DownloadPresets, DownloadRecord, FileCollisionPolicy,
-        NamedDownloadPreset, SubtitleFormat, VideoQuality, VideoCodecPreference, VideoContainer, DEFAULT_FILENAME_TEMPLATE,
-        MAX_SAVED_DOWNLOAD_PRESETS,
+        AudioFormat, AudioQuality, DEFAULT_FILENAME_TEMPLATE, DownloadMode, DownloadPresets,
+        DownloadRecord, FileCollisionPolicy, MAX_SAVED_DOWNLOAD_PRESETS, NamedDownloadPreset,
+        SubtitleFormat, VideoCodecPreference, VideoContainer, VideoQuality,
         is_supported_schedule_repeat_interval, normalize_download_speed_limit,
         normalize_filename_template, normalize_saved_download_preset_name, normalized_host_key,
     },
@@ -22,6 +22,7 @@ use crate::{
 mod backup;
 mod downloads;
 mod media_archive;
+mod portable_config;
 mod settings;
 mod subscriptions;
 
@@ -206,7 +207,11 @@ impl Store {
                     media_id TEXT,
                     media_identity TEXT,
                     video_codec TEXT NOT NULL DEFAULT 'automatic',
-                    video_container TEXT NOT NULL DEFAULT 'automatic'
+                    video_container TEXT NOT NULL DEFAULT 'automatic',
+                    range_start_seconds REAL,
+                    range_end_seconds REAL,
+                    notes TEXT NOT NULL DEFAULT '',
+                    tags TEXT NOT NULL DEFAULT ''
                  );
                  CREATE TABLE IF NOT EXISTS media_archive (
                     media_identity TEXT NOT NULL,
@@ -338,6 +343,10 @@ impl Store {
                 ("media_identity", "TEXT"),
                 ("video_codec", "TEXT NOT NULL DEFAULT 'automatic'"),
                 ("video_container", "TEXT NOT NULL DEFAULT 'automatic'"),
+                ("range_start_seconds", "REAL"),
+                ("range_end_seconds", "REAL"),
+                ("notes", "TEXT NOT NULL DEFAULT ''"),
+                ("tags", "TEXT NOT NULL DEFAULT ''"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -406,10 +415,10 @@ impl Store {
 }
 
 fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Result<()> {
+    crate::model::validate_time_range(record.range_start_seconds, record.range_end_seconds)
+        .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
-        record
-            .schedule_repeat_interval_seconds
-            .map_or(true, is_supported_schedule_repeat_interval),
+        record.schedule_repeat_interval_seconds.map_or(true, is_supported_schedule_repeat_interval),
         "unsupported scheduled download repeat interval"
     );
     let downloaded_bytes = sqlite_integer(record.downloaded_bytes, "downloaded_bytes")?;
@@ -429,7 +438,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container
+            video_codec, video_container, range_start_seconds, range_end_seconds
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -441,7 +450,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :priority, :retry_attempts, :next_retry_at,
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
-            :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container
+            :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
+            :range_start, :range_end
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -470,7 +480,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             filename_template=excluded.filename_template,
             collision_policy=excluded.collision_policy, media_id=excluded.media_id,
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
-            video_container=excluded.video_container",
+            video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
+            range_end_seconds=excluded.range_end_seconds",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -512,6 +523,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":media_identity": media_archive::media_identity(record),
             ":video_codec": record.video_codec.as_database_value(),
             ":video_container": record.video_container.as_database_value(),
+            ":range_start": record.range_start_seconds,
+            ":range_end": record.range_end_seconds,
         },
     )?;
     Ok(())
@@ -609,7 +622,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -653,6 +666,10 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 media_id: row.get(35)?,
                 video_codec: video_codec_from_row(row, 36)?,
                 video_container: video_container_from_row(row, 37)?,
+                range_start_seconds: row.get(38)?,
+                range_end_seconds: row.get(39)?,
+                notes: row.get(40)?,
+                tags: row.get(41)?,
             })
         })
         .optional()?;
@@ -679,7 +696,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -727,6 +744,10 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             media_id: row.get(35)?,
             video_codec: video_codec_from_row(row, 36)?,
             video_container: video_container_from_row(row, 37)?,
+            range_start_seconds: row.get(38)?,
+            range_end_seconds: row.get(39)?,
+            notes: row.get(40)?,
+            tags: row.get(41)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -774,8 +795,7 @@ fn download_speed_limit_from_row(row: &Row<'_>, index: usize) -> rusqlite::Resul
 
 fn normalized_filename_template_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<String> {
     let value: String = row.get(index)?;
-    Ok(normalize_filename_template(&value)
-        .unwrap_or_else(|_| DEFAULT_FILENAME_TEMPLATE.to_owned()))
+    Ok(normalize_filename_template(&value).unwrap_or_else(|_| DEFAULT_FILENAME_TEMPLATE.to_owned()))
 }
 
 fn subtitle_format_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<SubtitleFormat> {

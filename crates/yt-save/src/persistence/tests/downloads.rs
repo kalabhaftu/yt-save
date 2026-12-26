@@ -1,10 +1,41 @@
 use super::super::*;
 
 #[tokio::test]
+async fn annotations_are_validated_and_survive_reopen() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let path = directory.join("state.sqlite");
+    let store = Store::open(path.clone()).unwrap();
+    store
+        .save_download(DownloadRecord::queued("job".into(), "https://example.test/item".into(), 1))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .update_download_annotations(
+                "job",
+                " first\r\nsecond ".into(),
+                "Music, music, Study".into()
+            )
+            .await
+            .unwrap()
+    );
+    assert!(store.update_download_annotations("job", "x".repeat(4001), "".into()).await.is_err());
+    assert!(!store.update_download_annotations("missing", "".into(), "".into()).await.unwrap());
+    drop(store);
+    let reopened = Store::open(path).unwrap();
+    let row = reopened.list_downloads().await.unwrap().remove(0);
+    assert_eq!(row.notes, "first\nsecond");
+    assert_eq!(row.tags, "Music, Study");
+    drop(reopened);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn skipped_duplicate_is_removable_and_does_not_retry_or_archive() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let store = Store::open(temp_dir.join("state.sqlite3")).unwrap();
-    let mut record = DownloadRecord::queued("skipped".to_owned(), "https://example.test/item".to_owned(), 1);
+    let mut record =
+        DownloadRecord::queued("skipped".to_owned(), "https://example.test/item".to_owned(), 1);
     record.source = "Example".to_owned();
     record.media_id = Some("item".to_owned());
     store.save_download(record.clone()).await.unwrap();
@@ -26,7 +57,8 @@ async fn media_archive_survives_history_removal_and_distinguishes_variants() {
     let store = Store::open(directory.join("state.sqlite")).unwrap();
     let output = directory.join("media.mp4");
     std::fs::write(&output, b"media").unwrap();
-    let mut original = DownloadRecord::queued("original".into(), "https://example.test/watch".into(), 1);
+    let mut original =
+        DownloadRecord::queued("original".into(), "https://example.test/watch".into(), 1);
     original.source = "Example".into();
     original.media_id = Some("item".into());
     original.status = "Downloading".into();
@@ -34,7 +66,10 @@ async fn media_archive_survives_history_removal_and_distinguishes_variants() {
 
     let mut candidate = original.clone();
     candidate.id = "candidate".into();
-    assert_eq!(store.find_duplicate_media(&candidate).await.unwrap().unwrap().status, "Downloading");
+    assert_eq!(
+        store.find_duplicate_media(&candidate).await.unwrap().unwrap().status,
+        "Downloading"
+    );
     candidate.download_mode = DownloadMode::AudioOnly;
     assert!(store.find_duplicate_media(&candidate).await.unwrap().is_none());
     candidate.download_mode = DownloadMode::Video;
@@ -85,6 +120,8 @@ async fn download_state_survives_reopening_the_database() {
     record.collision_policy = FileCollisionPolicy::SeparateCopy;
     record.video_codec = VideoCodecPreference::H265;
     record.video_container = VideoContainer::Mkv;
+    record.range_start_seconds = Some(1.25);
+    record.range_end_seconds = Some(10.5);
     record.downloaded_bytes = Some(345);
     record.total_bytes = Some(1_000);
     record.eta_seconds = Some(12);
@@ -111,6 +148,8 @@ async fn download_state_survives_reopening_the_database() {
     assert_eq!(rows[0].collision_policy, FileCollisionPolicy::SeparateCopy);
     assert_eq!(rows[0].video_codec, VideoCodecPreference::H265);
     assert_eq!(rows[0].video_container, VideoContainer::Mkv);
+    assert_eq!(rows[0].range_start_seconds, Some(1.25));
+    assert_eq!(rows[0].range_end_seconds, Some(10.5));
     assert!(rows[0].queue_order > 0);
     assert_eq!(rows[0].priority, 0);
     std::fs::remove_dir_all(temp_dir).unwrap();

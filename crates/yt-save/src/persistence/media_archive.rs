@@ -47,13 +47,26 @@ fn media_variant(record: &DownloadRecord) -> String {
         record.selected_format_id.as_deref(),
         subtitles,
     );
+    if record.range_start_seconds.is_some() || record.range_end_seconds.is_some() {
+        return serde_json::to_string(&(
+            base,
+            record.video_codec.as_database_value(),
+            record.video_container.as_database_value(),
+            record.range_start_seconds,
+            record.range_end_seconds,
+        ))
+        .expect("serialize media variant");
+    }
     if video.is_some()
         && (record.video_codec != VideoCodecPreference::Automatic
             || record.video_container != VideoContainer::Automatic)
     {
         serde_json::to_string(&(
-            base, record.video_codec.as_database_value(), record.video_container.as_database_value(),
-        )).expect("serialize media variant")
+            base,
+            record.video_codec.as_database_value(),
+            record.video_container.as_database_value(),
+        ))
+        .expect("serialize media variant")
     } else {
         serde_json::to_string(&base).expect("serialize media variant")
     }

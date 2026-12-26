@@ -229,9 +229,28 @@ impl Store {
                     .and_then(FileCollisionPolicy::from_database_value)
                     .unwrap_or_default();
                 presets.video_codec = setting_value(connection, "new_download_video_codec")?
-                    .as_deref().and_then(VideoCodecPreference::from_database_value).unwrap_or_default();
-                presets.video_container = setting_value(connection, "new_download_video_container")?
-                    .as_deref().and_then(VideoContainer::from_database_value).unwrap_or_default();
+                    .as_deref()
+                    .and_then(VideoCodecPreference::from_database_value)
+                    .unwrap_or_default();
+                presets.video_container =
+                    setting_value(connection, "new_download_video_container")?
+                        .as_deref()
+                        .and_then(VideoContainer::from_database_value)
+                        .unwrap_or_default();
+                presets.range_start_seconds =
+                    setting_value(connection, "new_download_range_start")?
+                        .and_then(|value| value.parse::<f64>().ok());
+                presets.range_end_seconds = setting_value(connection, "new_download_range_end")?
+                    .and_then(|value| value.parse::<f64>().ok());
+                if crate::model::validate_time_range(
+                    presets.range_start_seconds,
+                    presets.range_end_seconds,
+                )
+                .is_err()
+                {
+                    presets.range_start_seconds = None;
+                    presets.range_end_seconds = None;
+                }
                 Ok(presets)
             })
         })
@@ -304,6 +323,8 @@ impl Store {
         include_auto_subtitles: bool,
         download_directory: String,
         filename_template: String,
+        organize_media_folders: bool,
+        group_downloads_by_site: bool,
         updated_at: i64,
     ) -> Result<Vec<NamedDownloadPreset>> {
         let name = normalize_saved_download_preset_name(&name)
@@ -325,6 +346,8 @@ impl Store {
                     existing.include_auto_subtitles = include_auto_subtitles;
                     existing.download_directory = download_directory;
                     existing.filename_template = filename_template;
+                    existing.organize_media_folders = Some(organize_media_folders);
+                    existing.group_downloads_by_site = Some(group_downloads_by_site);
                 } else {
                     if saved.len() >= MAX_SAVED_DOWNLOAD_PRESETS {
                         anyhow::bail!("You can save up to {MAX_SAVED_DOWNLOAD_PRESETS} presets.");
@@ -337,6 +360,8 @@ impl Store {
                         include_auto_subtitles,
                         download_directory,
                         filename_template,
+                        organize_media_folders: Some(organize_media_folders),
+                        group_downloads_by_site: Some(group_downloads_by_site),
                     });
                 }
                 let value = serde_json::to_string(&saved).context("serialize saved presets")?;
@@ -808,6 +833,8 @@ impl Store {
         presets: DownloadPresets,
         updated_at: i64,
     ) -> Result<()> {
+        crate::model::validate_time_range(presets.range_start_seconds, presets.range_end_seconds)
+            .map_err(anyhow::Error::msg)?;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             store.with_connection(|connection| {
@@ -828,7 +855,9 @@ impl Store {
                         ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated),
                         ('download_collision_policy', :collision_policy, :updated),
                         ('new_download_video_codec', :video_codec, :updated),
-                        ('new_download_video_container', :video_container, :updated)
+                        ('new_download_video_container', :video_container, :updated),
+                        ('new_download_range_start', :range_start, :updated),
+                        ('new_download_range_end', :range_end, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
                      WHERE app_settings.updated_at <= excluded.updated_at",
@@ -841,6 +870,8 @@ impl Store {
                         ":collision_policy": presets.collision_policy.as_database_value(),
                         ":video_codec": presets.video_codec.as_database_value(),
                         ":video_container": presets.video_container.as_database_value(),
+                        ":range_start": presets.range_start_seconds.map(|value| value.to_string()).unwrap_or_default(),
+                        ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":updated": updated_at,
                     },
                 )?;
@@ -892,9 +923,7 @@ fn read_saved_presets(connection: &rusqlite::Connection) -> Result<Vec<NamedDown
     }
 }
 
-fn normalize_saved_presets(
-    saved: Vec<NamedDownloadPreset>,
-) -> Vec<NamedDownloadPreset> {
+fn normalize_saved_presets(saved: Vec<NamedDownloadPreset>) -> Vec<NamedDownloadPreset> {
     let mut normalized = Vec::new();
     let mut names = HashSet::new();
     for mut preset in saved {
@@ -907,9 +936,8 @@ fn normalize_saved_presets(
         preset.name = name;
         preset.filename_template = normalize_filename_template(&preset.filename_template)
             .unwrap_or_else(|_| DEFAULT_FILENAME_TEMPLATE.to_owned());
-        preset.presets.download_speed_limit_bytes_per_second = normalize_download_speed_limit(
-            preset.presets.download_speed_limit_bytes_per_second,
-        );
+        preset.presets.download_speed_limit_bytes_per_second =
+            normalize_download_speed_limit(preset.presets.download_speed_limit_bytes_per_second);
         normalized.push(preset);
         if normalized.len() == MAX_SAVED_DOWNLOAD_PRESETS {
             break;

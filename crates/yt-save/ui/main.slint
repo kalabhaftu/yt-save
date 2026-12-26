@@ -1,4 +1,4 @@
-import { CheckBox, ComboBox, ListView, TextEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit, ListView, TextEdit } from "std-widgets.slint";
 
 struct DownloadRowData {
     id: string,
@@ -25,6 +25,8 @@ struct PlaylistEntryRowData {
 
 struct LibraryRowData {
     id: string,
+    notes: string,
+    tags: string,
     title: string,
     source: string,
     kind: string,
@@ -63,14 +65,21 @@ component ActionButton inherits Rectangle {
     in property <length> button-height: 42px;
     in property <length> button-min-width: 112px;
     callback clicked();
+    forward-focus: keyboard-focus;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.is-enabled;
+    accessible-action-default => {
+        if (root.is-enabled) { root.clicked(); }
+    }
 
     height: root.button-height;
     min-width: root.button-min-width;
     border-radius: 10px;
     background: primary ? #7968ff : #232638;
     opacity: is-enabled ? 1 : 0.45;
-    border-width: primary ? 0px : 1px;
-    border-color: #34384d;
+    border-width: keyboard-focus.has-focus ? 2px : (primary ? 0px : 1px);
+    border-color: keyboard-focus.has-focus ? #c5bfff : #34384d;
 
     Text {
         text: label;
@@ -84,6 +93,17 @@ component ActionButton inherits Rectangle {
     TouchArea {
         enabled: root.is-enabled;
         clicked => { root.clicked(); }
+    }
+    keyboard-focus := FocusScope {
+        width: 0px;
+        enabled: root.is-enabled;
+        key-pressed(event) => {
+            if (event.text == Key.Space || event.text == Key.Return) {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
     }
 }
 
@@ -126,10 +146,14 @@ export component MainWindow inherits Window {
     in-out property <bool> skip-duplicate-media: false;
     in-out property <string> video-codec: "Automatic";
     in-out property <string> video-container: "Automatic";
+    in-out property <string> range-start: "";
+    in-out property <string> range-end: "";
     in-out property <string> status-message: "Paste a media URL to get started.";
     in-out property <bool> database-backup-in-progress: false;
     in-out property <bool> database-restore-pending: false;
     in-out property <bool> confirm-database-restore: false;
+    in-out property <bool> confirm-configuration-import: false;
+    in-out property <bool> configuration-import-pending: false;
     in-out property <string> queue-summary: "No pending work";
     in property <bool> can-pause-all: false;
     in property <bool> can-resume-all: false;
@@ -156,6 +180,11 @@ export component MainWindow inherits Window {
     in-out property <bool> subscription-auto-queue-new-entries: false;
     in-out property <int> playlist-subscription-selected-count: 0;
     in-out property <string> library-search: "";
+    in-out property <string> annotation-id: "";
+    in-out property <string> annotation-title: "";
+    in-out property <string> annotation-notes: "";
+    in-out property <string> annotation-tags: "";
+    in-out property <bool> annotation-saving: false;
     in-out property <string> library-filter: "All files";
     in-out property <string> library-sort: "Newest first";
     in-out property <bool> clipboard-monitoring-enabled: false;
@@ -174,6 +203,7 @@ export component MainWindow inherits Window {
     in-out property <bool> app-update-install-ready: false;
     in-out property <bool> app-update-installing: false;
     in-out property <string> analyzed-title: "";
+    in property <string> analyzed-copy-text: "";
     in-out property <string> analyzed-details: "";
     in-out property <string> analyzed-description: "";
     in-out property <string> analyzed-chapters: "";
@@ -199,6 +229,7 @@ export component MainWindow inherits Window {
     in property <[PlaylistSubscriptionEntryRowData]> playlist-subscription-entries: [];
 
     callback analyze-requested(string);
+    callback copy-media-information-requested();
     callback cookie-sign-in-requested(string);
     callback cookie-clear-requested(string);
     callback cookie-vault-state-requested(string);
@@ -238,6 +269,7 @@ export component MainWindow inherits Window {
     callback collision-policy-changed(string);
     callback skip-duplicate-media-changed(bool);
     callback video-output-preferences-changed(string, string);
+    callback time-range-save-requested(string, string);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -248,12 +280,16 @@ export component MainWindow inherits Window {
     callback export-database-backup-requested();
     callback stage-database-restore-requested();
     callback cancel-pending-database-restore-requested();
+    callback export-configuration-requested();
+    callback import-configuration-requested();
+    callback cancel-configuration-import-requested();
     callback history-search-requested(string);
     callback library-search-requested(string);
     callback library-filter-requested(string);
     callback library-sort-requested(string);
     callback library-view-requested(bool);
     callback library-refresh-requested();
+    callback library-annotations-save-requested(string, string, string);
     callback cancel-download-requested(string);
     callback pause-download-requested(string);
     callback resume-download-requested(string);
@@ -267,7 +303,7 @@ export component MainWindow inherits Window {
     callback concurrent-fragments-requested(string);
     callback download-presets-changed(bool, bool, bool, bool, bool, string, string, string, string);
     callback apply-saved-download-preset-requested(string);
-    callback save-saved-download-preset-requested(string, string, string, bool, string, string);
+    callback save-saved-download-preset-requested(string, string, string, bool, string, string, bool, bool);
     callback delete-saved-download-preset-requested(string);
     callback auto-retry-attempts-requested(string);
     callback open-output-requested(string);
@@ -686,7 +722,7 @@ export component MainWindow inherits Window {
                                 x: 10px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                accessible-placeholder-text: "Search title, source, or file path";
+                                accessible-placeholder-text: "Search title, source, path, notes, or tags";
                                 color: #ecedf4;
                                 font-size: 12px;
                                 selection-background-color: #5751a3;
@@ -696,7 +732,7 @@ export component MainWindow inherits Window {
                                 x: 10px;
                                 width: parent.width - 20px;
                                 height: parent.height;
-                                text: "Search title, source, or file path";
+                                text: "Search title, source, path, notes, or tags";
                                 color: #727b92;
                                 font-size: 12px;
                                 overflow: elide;
@@ -717,6 +753,34 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    if root.annotation-id != "" : Rectangle {
+                        height: 164px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Notes & tags · " + root.annotation-title; color: #e4e6ef; font-size: 13px; font-weight: 600; overflow: elide; }
+                            TextEdit { text <=> root.annotation-notes; height: 60px; read-only: root.annotation-saving; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text { text: "Tags"; color: #9aa2b8; font-size: 11px; vertical-alignment: center; }
+                                LineEdit { text <=> root.annotation-tags; placeholder-text: "Comma-separated tags"; horizontal-stretch: 1; enabled: !root.annotation-saving; }
+                                ActionButton {
+                                    label: "Save";
+                                    primary: true;
+                                    is-enabled: !root.annotation-saving;
+                                    button-height: 30px;
+                                    clicked => {
+                                        root.annotation-saving = true;
+                                        root.library-annotations-save-requested(root.annotation-id, root.annotation-notes, root.annotation-tags);
+                                    }
+                                }
+                                ActionButton { label: "Close"; is-enabled: !root.annotation-saving; button-height: 30px; clicked => { root.annotation-id = ""; } }
+                            }
+                        }
+                    }
                     Rectangle {
                         background: #10131c;
                         border-width: 1px;
@@ -784,6 +848,18 @@ export component MainWindow inherits Window {
                                         button-height: 30px;
                                         button-min-width: 86px;
                                         clicked => { root.locate-library-file-requested(entry.id); }
+                                    }
+                                    ActionButton {
+                                        label: "Notes & tags";
+                                        is-enabled: !root.annotation-saving;
+                                        button-height: 30px;
+                                        button-min-width: 92px;
+                                        clicked => {
+                                            root.annotation-id = entry.id;
+                                            root.annotation-title = entry.title;
+                                            root.annotation-notes = entry.notes;
+                                            root.annotation-tags = entry.tags;
+                                        }
                                     }
                                     ActionButton {
                                         label: "Remove";
@@ -1053,7 +1129,7 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        height: 688px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
+                        height: 766px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
                         background: #151925;
                         border-width: 1px;
                         border-color: #2a3043;
@@ -1335,7 +1411,7 @@ export component MainWindow inherits Window {
                                     primary: true;
                                     button-height: 30px;
                                     button-min-width: 62px;
-                                    clicked => { root.save-saved-download-preset-requested(root.saved-download-preset-name-input, root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles, root.download-directory, root.filename-template); }
+                                    clicked => { root.save-saved-download-preset-requested(root.saved-download-preset-name-input, root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles, root.download-directory, root.filename-template, root.organize-media-folders, root.group-downloads-by-site); }
                                 }
                                 ActionButton {
                                     label: "Remove";
@@ -1488,6 +1564,19 @@ export component MainWindow inherits Window {
                                 wrap: word-wrap;
                             }
                             HorizontalLayout {
+                                height: 34px;
+                                spacing: 8px;
+                                Text { text: "Time range (s)"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                LineEdit { text <=> root.range-start; placeholder-text: "Start (optional)"; horizontal-stretch: 1; }
+                                LineEdit { text <=> root.range-end; placeholder-text: "End (optional)"; horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: "Apply";
+                                    button-height: 30px;
+                                    button-min-width: 65px;
+                                    clicked => { root.time-range-save-requested(root.range-start, root.range-end); }
+                                }
+                            }
+                            HorizontalLayout {
                                 height: 36px;
                                 spacing: 8px;
                                 Text {
@@ -1511,6 +1600,54 @@ export component MainWindow inherits Window {
                                     button-height: 30px;
                                     button-min-width: 156px;
                                     clicked => { root.export-database-backup-requested(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
+                                Text { text: "Configuration"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                Text {
+                                    text: root.confirm-configuration-import ? "Import replaces portable preferences. Restart after importing to load them." : "Transfer preferences without download paths, queue or sign-in cookies.";
+                                    color: root.confirm-configuration-import ? #dfb86f : #727b92;
+                                    font-size: 10px;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    wrap: word-wrap;
+                                }
+                                ActionButton {
+                                    label: "Export…";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 72px;
+                                    clicked => { root.export-configuration-requested(); }
+                                }
+                                if !root.confirm-configuration-import : ActionButton {
+                                    label: "Import…";
+                                    is-enabled: !root.database-backup-in-progress && !root.configuration-import-pending;
+                                    button-height: 30px;
+                                    button-min-width: 72px;
+                                    clicked => { root.confirm-configuration-import = true; }
+                                }
+                                if root.confirm-configuration-import : ActionButton {
+                                    label: "Choose file…";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 90px;
+                                    clicked => { root.import-configuration-requested(); }
+                                }
+                                if root.confirm-configuration-import : ActionButton {
+                                    label: "Cancel";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 65px;
+                                    clicked => { root.confirm-configuration-import = false; }
+                                }
+                                if root.configuration-import-pending : ActionButton {
+                                    label: "Cancel import";
+                                    is-enabled: !root.database-backup-in-progress;
+                                    button-height: 30px;
+                                    button-min-width: 100px;
+                                    clicked => { root.cancel-configuration-import-requested(); }
                                 }
                             }
                             HorizontalLayout {
@@ -1855,7 +1992,18 @@ export component MainWindow inherits Window {
                             padding-left: 16px;
                             padding-right: 16px;
                             spacing: 6px;
-                            Text { text: root.analyzed-title; color: #e9ebf4; font-size: 14px; font-weight: 600; }
+                            HorizontalLayout {
+                                height: 28px;
+                                spacing: 8px;
+                                Text { text: root.analyzed-title; color: #e9ebf4; font-size: 14px; font-weight: 600; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                                ActionButton {
+                                    label: "Copy info";
+                                    is-enabled: root.analyzed-copy-text != "";
+                                    button-height: 26px;
+                                    button-min-width: 84px;
+                                    clicked => { root.copy-media-information-requested(); }
+                                }
+                            }
                             Text { text: root.analyzed-details; color: #8c95ad; font-size: 12px; }
                             if root.analyzed-description != "" : Text {
                                 text: root.analyzed-description;

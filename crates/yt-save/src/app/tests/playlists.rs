@@ -39,6 +39,8 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         },
     ];
     let presets = DownloadPresets {
+        range_start_seconds: None,
+        range_end_seconds: None,
         video_codec: Default::default(),
         video_container: Default::default(),
         collision_policy: Default::default(),
@@ -96,7 +98,7 @@ fn auto_queue_status_reports_queued_and_review_entries_separately() {
         playlist_subscription_check_status(PlaylistSubscriptionCheckResult {
             new_entries: 0,
             auto_queued_entries: 0,
-            auto_queue_skipped_for_subtitle_mode: false,
+            auto_queue_skipped_for_individual_options: false,
         }),
         "Playlist checked. No new entries were found."
     );
@@ -104,25 +106,25 @@ fn auto_queue_status_reports_queued_and_review_entries_separately() {
         playlist_subscription_check_status(PlaylistSubscriptionCheckResult {
             new_entries: 3,
             auto_queued_entries: 0,
-            auto_queue_skipped_for_subtitle_mode: false,
+            auto_queue_skipped_for_individual_options: false,
         })
         .contains("Review them before queueing")
     );
     let mixed = playlist_subscription_check_status(PlaylistSubscriptionCheckResult {
         new_entries: 3,
         auto_queued_entries: 2,
-        auto_queue_skipped_for_subtitle_mode: false,
+        auto_queue_skipped_for_individual_options: false,
     });
     assert!(mixed.contains("auto-queued 2 available entries"));
     assert!(mixed.contains("Unavailable entries remain for review"));
 
-    let subtitles_only = playlist_subscription_check_status(PlaylistSubscriptionCheckResult {
+    let individual_options = playlist_subscription_check_status(PlaylistSubscriptionCheckResult {
         new_entries: 3,
         auto_queued_entries: 0,
-        auto_queue_skipped_for_subtitle_mode: true,
+        auto_queue_skipped_for_individual_options: true,
     });
-    assert!(subtitles_only.contains("remain in review"));
-    assert!(subtitles_only.contains("subtitle-only mode"));
+    assert!(individual_options.contains("remain in review"));
+    assert!(individual_options.contains("individual media URLs"));
 }
 
 #[test]

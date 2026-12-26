@@ -1,6 +1,28 @@
 use super::*;
 
 impl Store {
+    /// Update annotations without changing download state or touching the file.
+    pub async fn update_download_annotations(
+        &self,
+        id: &str,
+        notes: String,
+        tags: String,
+    ) -> Result<bool> {
+        let (notes, tags) = crate::model::normalize_download_annotations(&notes, &tags)
+            .map_err(anyhow::Error::msg)?;
+        let id = id.to_owned();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                Ok(connection.execute(
+                    "UPDATE downloads SET notes = ?1, tags = ?2 WHERE id = ?3",
+                    rusqlite::params![notes, tags, id],
+                )? == 1)
+            })
+        })
+        .await
+        .context("join download annotation write")?
+    }
     pub async fn list_downloads(&self) -> Result<Vec<DownloadRecord>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || store.with_connection(load_downloads))
@@ -304,7 +326,10 @@ impl Store {
                     transaction.commit()?;
                     return Ok(false);
                 };
-                if !matches!(status.as_str(), "Completed" | "Failed" | "Canceled" | "Interrupted" | "Skipped") {
+                if !matches!(
+                    status.as_str(),
+                    "Completed" | "Failed" | "Canceled" | "Interrupted" | "Skipped"
+                ) {
                     transaction.commit()?;
                     return Ok(false);
                 }

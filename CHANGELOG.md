@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Add time range downloads for individual video and audio links, with validated seconds, per-job snapshots and distinct output names.
+- Add versioned portable preferences export and staged import. Machine paths, sign-in data, clipboard consent and queue history stay local.
+- Add Copy info for analyzed media, keyboard focus and activation for buttons, and a socket timeout for stalled requests.
+- Save folder organization choices with named presets and order preference writes when applying them.
+- - Add searchable library notes and tags with CSV export.
+- Release suite passed with 227 tests and one ignored live-network test. Windows runtime acceptance remains pending.
+
+
 - Publish plain `vMAJOR.MINOR.PATCH` release tags as stable and SemVer prerelease tags as preview releases; retain checksum assets and generated release notes.
 - Add a user-controlled application updater with persisted Stable/Preview channels, SemVer release ordering, GitHub prerelease channel handling, release notes, matching MSI/Inno installer selection, bounded GitHub downloads, SHA-256 verification, and an idle-queue installer handoff. A committed-shutdown handshake protects queue dispatch recovery; yt-dlp updates recheck shutdown after waiting for the shared gate; failed installer handoffs signal and wait for their helper to stop. Windows upgrade, UAC, failure-recovery, and data-preservation acceptance remain pending; GitHub's API digest is not an independent publisher signature.
 - Add a pinned cargo-deny license/source policy for Rust dependencies, run it with the security audit workflow, and document its scoped Slint GPL option and source allowlist.

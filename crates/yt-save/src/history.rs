@@ -1,6 +1,6 @@
 use crate::model::DownloadRecord;
 
-const HISTORY_COLUMNS: [&str; 31] = [
+const HISTORY_COLUMNS: [&str; 33] = [
     "id",
     "url",
     "queue_order",
@@ -32,6 +32,8 @@ const HISTORY_COLUMNS: [&str; 31] = [
     "next_retry_at_unix",
     "scheduled_at_unix",
     "schedule_repeat_interval_seconds",
+    "notes",
+    "tags",
 ];
 
 pub(crate) fn download_history_csv(records: &[DownloadRecord]) -> String {
@@ -70,6 +72,8 @@ pub(crate) fn download_history_csv(records: &[DownloadRecord]) -> String {
             optional_display(record.next_retry_at),
             optional_display(record.scheduled_at),
             optional_display(record.schedule_repeat_interval_seconds),
+            record.notes.clone(),
+            record.tags.clone(),
         ];
         append_csv_row(&mut output, fields.iter().map(String::as_str));
     }
@@ -109,7 +113,7 @@ mod tests {
         assert!(csv.starts_with("\"id\",\"url\",\"queue_order\""));
         assert!(csv.contains("\"exact_format_id\",\"download_speed_limit_bytes_per_second\""));
         assert!(csv.ends_with(
-            "\"created_at_unix\",\"updated_at_unix\",\"automatic_retry_attempts\",\"next_retry_at_unix\",\"scheduled_at_unix\",\"schedule_repeat_interval_seconds\"\r\n"
+            "\"created_at_unix\",\"updated_at_unix\",\"automatic_retry_attempts\",\"next_retry_at_unix\",\"scheduled_at_unix\",\"schedule_repeat_interval_seconds\",\"notes\",\"tags\"\r\n"
         ));
         assert_eq!(csv.matches("\r\n").count(), 1);
     }
@@ -149,7 +153,7 @@ mod tests {
         ));
         assert!(
             csv.contains(
-                "\"C:\\Media\\item.mp4\",\"\",\"1700000000\",\"1700000060\",\"0\",\"\",\"1700000030\",\"\"\r\n"
+                "\"C:\\Media\\item.mp4\",\"\",\"1700000000\",\"1700000060\",\"0\",\"\",\"1700000030\",\"\",\"\",\"\"\r\n"
             )
         );
     }

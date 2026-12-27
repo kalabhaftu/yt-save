@@ -29,6 +29,8 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 ## Latest implementation
 
+- Conditional scheduling supports a minimum free-space threshold, Windows network cost and preferred profile restrictions, and daily concurrency and per-job bandwidth limits. Policy-paused jobs resume when conditions recover during the same app session. Network profile preferences remain machine-local.
+
 - Chapter splitting stores verified chapter paths in an isolated per-job, per-attempt folder. yt-dlp retains the original media.
 - Subscriptions can reference a named download preset. Referenced presets cannot be deleted until the subscription changes its selection. Optional pending-review retention marks older entries ignored while retaining archive keys and local files.
 - A daily local-time queue window restricts new job starts. Overnight windows work and active jobs may finish outside the window.
@@ -40,6 +42,6 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 ## Verification and next work
 
-The release suite passed with 247 passed, 0 failed and 1 ignored live-network test. The build used release-profile overrides LTO=false and codegen-units=16 after the default thin-LTO build ran out of memory. Formatting, Windows-target cargo-deny advisories, and license/source checks passed. The advisory check reported maintenance and yanked-package warnings. Windows UI, live chapter and subtitle downloads, keyboard navigation, clipboard, installer upgrade and signing acceptance remain open.
+The release suite passed with 255 passed, 0 failed and 1 ignored live-network test. Release Clippy passed. The build used release-profile overrides LTO=false and codegen-units=16 after the default thin-LTO build ran out of memory. Formatting, Windows-target cargo-deny advisories, and license/source checks passed. The advisory check reported maintenance and yanked-package warnings. GitHub CI and security audit passed for 4bc8ef1. Windows UI, live chapter and subtitle downloads, keyboard navigation, clipboard, installer upgrade and signing acceptance remain open.
 
-Continue against the full master brief. Priorities include remaining conditional scheduling (reliable Windows network state, disk thresholds during downloads and scheduled concurrency/bandwidth), local conversion and trimming tools, and Windows runtime acceptance. Update the feature matrix with evidence. Preserve prompt.txt and avoid broad build-output cleanup.
+Continue against the full master brief. Priorities include local conversion tools, remaining Windows runtime acceptance, installer upgrade and signing, and release metadata. Update the feature matrix with evidence. Preserve prompt.txt and avoid broad build-output cleanup.

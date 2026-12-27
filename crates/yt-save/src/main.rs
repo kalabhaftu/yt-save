@@ -14,12 +14,15 @@ mod app_update;
 mod clipboard_monitor;
 mod cookie_auth;
 mod dependencies;
+mod disk_policy;
 mod disk_space;
 mod engine;
 mod history;
 mod model;
+mod network_policy;
 mod persistence;
 mod queue_window;
+mod scheduled_limits;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]

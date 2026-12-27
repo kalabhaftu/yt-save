@@ -20,10 +20,13 @@ use crate::{
 };
 
 mod backup;
+mod disk_policy;
 mod downloads;
 mod media_archive;
+mod network_policy;
 mod portable_config;
 mod queue_window;
+mod scheduled_limits;
 mod settings;
 mod subscriptions;
 mod subtitle_preferences;

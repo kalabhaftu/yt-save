@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 const FORMAT_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 
-/// A portable subset of preferences. No filesystem paths or credentials are included.
+/// A portable subset of preferences. No filesystem paths, credentials or Windows
+/// network profile names are included. Network policies stay on the local machine.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PortableConfiguration {
@@ -16,6 +17,10 @@ struct PortableConfiguration {
     max_concurrent_downloads: usize,
     #[serde(default)]
     queue_window: crate::queue_window::QueueWindow,
+    #[serde(default)]
+    scheduled_limits: crate::scheduled_limits::ScheduledLimits,
+    #[serde(default)]
+    disk_policy: crate::disk_policy::DiskPolicy,
     #[serde(default = "default_subtitle_languages")]
     subtitle_languages: String,
     #[serde(default)]
@@ -45,6 +50,8 @@ impl PortableConfiguration {
             "invalid download concurrency"
         );
         anyhow::ensure!(self.queue_window.is_valid(), "invalid queue window");
+        anyhow::ensure!(self.scheduled_limits.is_valid(), "invalid scheduled limits");
+        anyhow::ensure!(self.disk_policy.is_valid(), "invalid disk policy");
         anyhow::ensure!(
             crate::model::normalize_subtitle_languages(&self.subtitle_languages).is_some(),
             "invalid subtitle languages"
@@ -89,7 +96,7 @@ impl Store {
     }
 
     /// Serialize portable settings only. Named presets, destinations, clipboard
-    /// consent, subscriptions, history and authentication stay on this machine.
+    /// consent, subscriptions, history, authentication and network policies stay on this machine.
     pub async fn export_portable_configuration(&self) -> Result<String> {
         let tray = self.load_tray_preferences().await?;
         let (subtitle_languages, subtitle_format, include_auto_subtitles) =
@@ -102,6 +109,8 @@ impl Store {
             skip_duplicate_media: self.load_skip_duplicate_media().await?,
             max_concurrent_downloads: self.load_max_concurrent_downloads().await?,
             queue_window: self.load_queue_window().await?,
+            scheduled_limits: self.load_scheduled_limits().await?,
+            disk_policy: self.load_disk_policy().await?,
             subtitle_languages,
             subtitle_format,
             include_auto_subtitles,
@@ -127,6 +136,10 @@ impl Store {
                 let downloads = config.downloads;
                 let queue_window = serde_json::to_string(&config.queue_window)
                     .context("serialize imported queue window")?;
+                let scheduled_limits = serde_json::to_string(&config.scheduled_limits)
+                    .context("serialize imported scheduled limits")?;
+                let disk_policy = serde_json::to_string(&config.disk_policy)
+                    .context("serialize imported disk policy")?;
                 let mut values = downloads.database_values().into_iter().collect::<Vec<_>>();
                 values.extend([
                     ("download_collision_policy", downloads.collision_policy.as_database_value().to_owned()),
@@ -142,6 +155,8 @@ impl Store {
                     ("skip_duplicate_media", config.skip_duplicate_media.to_string()),
                     ("max_concurrent_downloads", config.max_concurrent_downloads.to_string()),
                     ("queue_window", queue_window),
+                    ("scheduled_limits", scheduled_limits),
+                    ("disk_policy", disk_policy),
                     ("new_download_subtitle_languages", config.subtitle_languages),
                     ("new_download_subtitle_format", config.subtitle_format.as_database_value().to_owned()),
                     ("new_download_auto_subtitles", config.include_auto_subtitles.to_string()),
@@ -177,6 +192,10 @@ mod tests {
         let target = Store::open(directory.join("target.sqlite")).unwrap();
         source.set_max_concurrent_downloads(5, 1).await.unwrap();
         source.set_group_downloads_by_site(true, 1).await.unwrap();
+        source
+            .set_disk_policy(crate::disk_policy::DiskPolicy::from_gib(5).unwrap(), 1)
+            .await
+            .unwrap();
         source.set_default_download_directory("C:/Private/source".into(), 1).await.unwrap();
         target.set_default_download_directory("C:/Private/target".into(), 1).await.unwrap();
         source.set_clipboard_monitoring_enabled(true, 1).await.unwrap();
@@ -186,6 +205,7 @@ mod tests {
         target.import_portable_configuration(&json, 2).await.unwrap();
         assert_eq!(target.load_max_concurrent_downloads().await.unwrap(), 5);
         assert!(target.load_group_downloads_by_site().await.unwrap());
+        assert_eq!(target.load_disk_policy().await.unwrap().min_free_gib(), 5);
         assert!(!target.load_clipboard_monitoring_enabled().await.unwrap());
         assert_eq!(
             target.get_or_initialize_download_directory("fallback".into()).await.unwrap(),
@@ -203,6 +223,10 @@ mod tests {
         store.set_max_concurrent_downloads(3, 1).await.unwrap();
         let mut config: serde_json::Value =
             serde_json::from_str(&store.export_portable_configuration().await.unwrap()).unwrap();
+        config["disk_policy"]["min_free_gib"] = 10241.into();
+        assert!(store.import_portable_configuration(&config.to_string(), 2).await.is_err());
+        assert_eq!(store.load_disk_policy().await.unwrap().min_free_gib(), 0);
+        config["disk_policy"]["min_free_gib"] = 0.into();
         config["max_concurrent_downloads"] = 100.into();
         assert!(store.import_portable_configuration(&config.to_string(), 2).await.is_err());
         assert_eq!(store.load_max_concurrent_downloads().await.unwrap(), 3);

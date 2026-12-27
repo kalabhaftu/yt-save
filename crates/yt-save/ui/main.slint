@@ -136,8 +136,17 @@ export component MainWindow inherits Window {
     in-out property <string> schedule-local-time: "";
     in-out property <string> schedule-repeat: "Once";
     in-out property <bool> queue-window-enabled: false;
+    in-out property <bool> network-avoid-metered: false;
+    in-out property <string> network-preferred-profiles: "";
+    in-out property <string> network-policy-status: "Check the current Windows profile to see its name.";
     in-out property <string> queue-window-start: "22:00";
     in-out property <string> queue-window-end: "07:00";
+    in-out property <bool> scheduled-limits-enabled: false;
+    in-out property <string> scheduled-limits-start: "22:00";
+    in-out property <string> scheduled-limits-end: "07:00";
+    in-out property <string> scheduled-limits-concurrency: "1";
+    in-out property <string> scheduled-limits-speed: "Unlimited";
+    in-out property <string> disk-min-free-gib: "0";
     in-out property <bool> organize-media-folders: true;
     in-out property <bool> group-downloads-by-site: false;
     in-out property <string> audio-format: "original";
@@ -336,6 +345,10 @@ export component MainWindow inherits Window {
     callback download-priority-requested(string, int);
     callback max-concurrent-downloads-requested(string);
     callback queue-window-save-requested(bool, string, string);
+    callback network-policy-save-requested(bool, string);
+    callback network-inspect-requested();
+    callback scheduled-limits-save-requested(bool, string, string, string, string);
+    callback disk-policy-save-requested(string);
     callback subtitle-preferences-changed(string, string, bool);
     callback max-concurrent-per-host-requested(string);
     callback concurrent-fragments-requested(string);
@@ -2479,7 +2492,7 @@ export component MainWindow inherits Window {
                     }
 
                     VerticalLayout {
-                        height: 188px;
+                        height: 300px;
                         spacing: 4px;
                         HorizontalLayout {
                             height: 36px;
@@ -2584,6 +2597,29 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             height: 34px;
                             spacing: 8px;
+                            CheckBox { text: "Avoid metered networks"; checked <=> root.network-avoid-metered; }
+                            LineEdit { text <=> root.network-preferred-profiles; placeholder-text: "Preferred Windows profiles, comma-separated"; horizontal-stretch: 1; }
+                            ActionButton {
+                                label: "Check network";
+                                button-height: 28px;
+                                clicked => { root.network-inspect-requested(); }
+                            }
+                            ActionButton {
+                                label: "Save network";
+                                button-height: 28px;
+                                clicked => { root.network-policy-save-requested(root.network-avoid-metered, root.network-preferred-profiles); }
+                            }
+                        }
+                        Text {
+                            text: root.network-policy-status;
+                            color: #727b92;
+                            font-size: 10px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 8px;
                             CheckBox { text: "Daily start window"; checked <=> root.queue-window-enabled; }
                             LineEdit { text <=> root.queue-window-start; width: 64px; enabled: root.queue-window-enabled; }
                             Text { text: "to"; color: #a1a8bb; vertical-alignment: center; }
@@ -2595,6 +2631,50 @@ export component MainWindow inherits Window {
                                 clicked => { root.queue-window-save-requested(root.queue-window-enabled, root.queue-window-start, root.queue-window-end); }
                             }
                             Text { text: "Local time · running jobs finish"; color: #727b92; font-size: 10px; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
+                            CheckBox { text: "Scheduled limits"; checked <=> root.scheduled-limits-enabled; }
+                            LineEdit { text <=> root.scheduled-limits-start; width: 64px; enabled: root.scheduled-limits-enabled; }
+                            Text { text: "to"; color: #a1a8bb; vertical-alignment: center; }
+                            LineEdit { text <=> root.scheduled-limits-end; width: 64px; enabled: root.scheduled-limits-enabled; }
+                            ComboBox {
+                                model: ["1", "2", "3", "4", "5", "6", "7", "8"];
+                                current-value <=> root.scheduled-limits-concurrency;
+                                width: 58px;
+                                enabled: root.scheduled-limits-enabled;
+                            }
+                            Text { text: "jobs"; color: #a1a8bb; vertical-alignment: center; }
+                            Text { text: "Per-job speed"; color: #a1a8bb; font-size: 11px; vertical-alignment: center; }
+                            ComboBox {
+                                model: ["Unlimited", "250 KB/s", "500 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s", "25 MB/s", "50 MB/s"];
+                                current-value <=> root.scheduled-limits-speed;
+                                width: 112px;
+                                enabled: root.scheduled-limits-enabled;
+                            }
+                            ActionButton {
+                                label: "Save limits";
+                                button-height: 28px;
+                                button-min-width: 90px;
+                                clicked => {
+                                    root.scheduled-limits-save-requested(root.scheduled-limits-enabled, root.scheduled-limits-start, root.scheduled-limits-end, root.scheduled-limits-concurrency, root.scheduled-limits-speed);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
+                            Text { text: "Minimum free space (GiB)"; color: #a1a8bb; font-size: 11px; vertical-alignment: center; }
+                            LineEdit { text <=> root.disk-min-free-gib; width: 74px; }
+                            ActionButton {
+                                label: "Save limit";
+                                button-height: 28px;
+                                button-min-width: 90px;
+                                clicked => { root.disk-policy-save-requested(root.disk-min-free-gib); }
+                            }
+                            Text { text: "0 disables the limit"; color: #727b92; font-size: 10px; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         HorizontalLayout {

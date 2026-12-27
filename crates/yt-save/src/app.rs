@@ -1220,6 +1220,9 @@ pub fn run() -> Result<()> {
     let applying_named_download_preset = Arc::new(AtomicBool::new(false));
     let max_concurrent_downloads = runtime.block_on(store.load_max_concurrent_downloads())?;
     let queue_window = runtime.block_on(store.load_queue_window())?;
+    let network_policy = runtime.block_on(store.load_network_policy())?;
+    let scheduled_limits = runtime.block_on(store.load_scheduled_limits())?;
+    let disk_policy = runtime.block_on(store.load_disk_policy())?;
     let (subtitle_languages, subtitle_format, include_auto_subtitles) =
         runtime.block_on(store.load_subtitle_preferences())?;
     let max_concurrent_per_host = runtime.block_on(store.load_max_concurrent_per_host())?;
@@ -1282,8 +1285,18 @@ pub fn run() -> Result<()> {
     window.set_video_quality(download_presets.video_quality.label().into());
     window.set_max_concurrent_downloads(max_concurrent_downloads.to_string().into());
     window.set_queue_window_enabled(queue_window.enabled());
+    window.set_network_avoid_metered(network_policy.avoid_metered());
+    window.set_network_preferred_profiles(network_policy.preferred_profiles().into());
     window.set_queue_window_start(queue_window.start().into());
     window.set_queue_window_end(queue_window.end().into());
+    window.set_scheduled_limits_enabled(scheduled_limits.enabled());
+    window.set_scheduled_limits_start(scheduled_limits.start().into());
+    window.set_scheduled_limits_end(scheduled_limits.end().into());
+    window.set_scheduled_limits_concurrency(scheduled_limits.concurrency().to_string().into());
+    window.set_scheduled_limits_speed(
+        download_speed_limit_label(scheduled_limits.bytes_per_second()).into(),
+    );
+    window.set_disk_min_free_gib(disk_policy.min_free_gib().to_string().into());
     window.set_subtitle_languages(subtitle_languages.into());
     window.set_subtitle_format(subtitle_format.as_database_value().into());
     window.set_include_auto_subtitles(include_auto_subtitles);
@@ -5034,6 +5047,112 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let scheduled_limits_store = store.clone();
+    let scheduled_limits_events = events_tx.clone();
+    let scheduled_limits_wake = queue_wake.clone();
+    let scheduled_limits_handle = handle.clone();
+    window.on_scheduled_limits_save_requested(move |enabled, start, end, concurrency, speed| {
+        let concurrency = concurrency.parse::<usize>().unwrap_or_default();
+        let speed_value = crate::model::download_speed_limit_from_label(&speed);
+        if download_speed_limit_label(speed_value) != speed.as_str() {
+            let _ = scheduled_limits_events
+                .send(UiEvent::Status("Choose a supported scheduled speed.".to_owned()));
+            return;
+        }
+        let policy = match crate::scheduled_limits::ScheduledLimits::from_inputs(
+            enabled,
+            &start,
+            &end,
+            concurrency,
+            speed_value,
+        ) {
+            Ok(policy) => policy,
+            Err(message) => {
+                let _ = scheduled_limits_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        let store = scheduled_limits_store.clone();
+        let events = scheduled_limits_events.clone();
+        let wake = scheduled_limits_wake.clone();
+        scheduled_limits_handle.spawn(async move {
+            match store.set_scheduled_limits(policy, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status(
+                        "Scheduled limits saved. They apply to newly started jobs.".to_owned(),
+                    ));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save scheduled limits");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save scheduled limits: {error}")));
+                }
+            }
+        });
+    });
+
+    let network_store = store.clone();
+    let network_events = events_tx.clone();
+    let network_wake = queue_wake.clone();
+    let network_handle = handle.clone();
+    window.on_network_policy_save_requested(move |avoid_metered, profiles| {
+        let policy =
+            match crate::network_policy::NetworkPolicy::from_inputs(avoid_metered, &profiles) {
+                Ok(policy) => policy,
+                Err(message) => {
+                    let _ = network_events.send(UiEvent::Status(message));
+                    return;
+                }
+            };
+        let store = network_store.clone();
+        let events = network_events.clone();
+        let wake = network_wake.clone();
+        network_handle.spawn(async move {
+            match store.set_network_policy(policy, now()).await {
+                Ok(()) => {
+                    let _ = events
+                        .send(UiEvent::Status("Network scheduling preferences saved.".to_owned()));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save network scheduling preferences");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save network preferences: {error}"
+                    )));
+                }
+            }
+        });
+    });
+    let inspect_network_window = window.as_weak();
+    let inspect_network_handle = handle.clone();
+    window.on_network_inspect_requested(move || {
+        let weak_window = inspect_network_window.clone();
+        if let Some(window) = weak_window.upgrade() {
+            window.set_network_policy_status("Checking Windows network state…".into());
+        }
+        inspect_network_handle.spawn(async move {
+            use crate::network_policy::{NetworkCost, NetworkSnapshot};
+            let status = match crate::network_policy::network_snapshot().await {
+                NetworkSnapshot::Unknown => "Windows network state unavailable.".to_owned(),
+                NetworkSnapshot::Offline => "Windows reports no Internet connection.".to_owned(),
+                NetworkSnapshot::Connected { profile, cost } => {
+                    let cost = match cost {
+                        NetworkCost::Unknown => "cost unknown",
+                        NetworkCost::Unrestricted => "unrestricted",
+                        NetworkCost::Metered => "metered or restricted",
+                    };
+                    format!("Windows profile: {profile} · {cost}")
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade() {
+                    window.set_network_policy_status(status.into());
+                }
+            });
+        });
+    });
+
     let queue_window_store = store.clone();
     let queue_window_events = events_tx.clone();
     let queue_window_wake = queue_wake.clone();
@@ -5059,6 +5178,41 @@ pub fn run() -> Result<()> {
                     error!(%error, "save daily queue window");
                     let _ = events
                         .send(UiEvent::Status(format!("Could not save queue window: {error}")));
+                }
+            }
+        });
+    });
+
+    let disk_policy_store = store.clone();
+    let disk_policy_events = events_tx.clone();
+    let disk_policy_wake = queue_wake.clone();
+    let disk_policy_handle = handle.clone();
+    window.on_disk_policy_save_requested(move |value| {
+        let policy = value
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .and_then(|value| crate::disk_policy::DiskPolicy::from_gib(value).ok());
+        let Some(policy) = policy else {
+            let _ = disk_policy_events.send(UiEvent::Status(
+                "Enter a whole number from 0 to 10240 GiB. Zero disables the limit.".to_owned(),
+            ));
+            return;
+        };
+        let store = disk_policy_store.clone();
+        let events = disk_policy_events.clone();
+        let wake = disk_policy_wake.clone();
+        disk_policy_handle.spawn(async move {
+            match store.set_disk_policy(policy, now()).await {
+                Ok(()) => {
+                    let _ =
+                        events.send(UiEvent::Status("Minimum free space limit saved.".to_owned()));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save minimum free space limit");
+                    let _ =
+                        events.send(UiEvent::Status(format!("Could not save disk limit: {error}")));
                 }
             }
         });
@@ -7272,6 +7426,7 @@ async fn run_queue_dispatcher(
 ) {
     let ShutdownState { started: shutdown_started, committed: shutdown_committed } = shutdown;
     let mut workers = JoinSet::new();
+    let mut policy_paused = HashSet::<String>::new();
     let active_host_counts: ActiveHostCounts = Arc::new(Mutex::new(HashMap::new()));
     loop {
         if shutdown_started.load(Ordering::Acquire) {
@@ -7320,6 +7475,139 @@ async fn run_queue_dispatcher(
                 None
             }
         };
+        let disk_policy = match store.load_disk_policy().await {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                error!(%error, "read disk policy; delaying dispatch");
+                retry_after_error = true;
+                None
+            }
+        };
+        let mut policy_blocked = false;
+        let network_policy = match store.load_network_policy().await {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                error!(%error, "read network policy; delaying dispatch");
+                retry_after_error = true;
+                None
+            }
+        };
+        let mut network_blocked = false;
+        if let Some(policy) = network_policy.as_ref()
+            && policy.enabled()
+        {
+            let snapshot = crate::network_policy::network_snapshot().await;
+            if let Err(message) = policy.allows(&snapshot) {
+                network_blocked = true;
+                if !workers.is_empty() {
+                    match store.list_downloads().await {
+                        Ok(records) => {
+                            for record in records.iter().filter(|record| {
+                                matches!(
+                                    record.status.as_str(),
+                                    "Analyzing" | "Downloading" | "Post-processing"
+                                )
+                            }) {
+                                match request_pause_for_active_record(&store, &active_jobs, record)
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        policy_paused.insert(record.id.clone());
+                                        let _ = events.send(UiEvent::Status(format!("{message} Pausing the download. Resume it when the connection is suitable.")));
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        error!(%error, job_id = %record.id, "pause for network policy")
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            error!(%error, "check active downloads for network policy");
+                            retry_after_error = true;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(policy) = disk_policy
+            && policy.min_free_gib() > 0
+            && !workers.is_empty()
+        {
+            match store.list_downloads().await {
+                Ok(records) => {
+                    for record in records.iter().filter(|record| {
+                        matches!(
+                            record.status.as_str(),
+                            "Analyzing" | "Downloading" | "Post-processing"
+                        )
+                    }) {
+                        let destination = PathBuf::from(&record.download_directory);
+                        let message = match policy.check_async(destination).await {
+                            Ok(()) => continue,
+                            Err(message) => message,
+                        };
+                        match request_pause_for_active_record(&store, &active_jobs, record).await {
+                            Ok(true) => {
+                                policy_paused.insert(record.id.clone());
+                                let _ = events.send(UiEvent::Status(format!(
+                                    "{message} Pausing the download. Partial files are kept."
+                                )));
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                error!(%error, job_id = %record.id, "pause for low disk space")
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "check active downloads for disk policy");
+                    retry_after_error = true;
+                }
+            }
+        }
+        if !network_blocked
+            && network_policy.is_some()
+            && let Some(disk_policy) = disk_policy
+            && !policy_paused.is_empty()
+        {
+            match store.list_downloads().await {
+                Ok(records) => {
+                    for id in policy_paused.clone() {
+                        let Some(record) = records.iter().find(|record| record.id == id) else {
+                            policy_paused.remove(&id);
+                            continue;
+                        };
+                        if record.status == "Pausing" {
+                            continue;
+                        }
+                        if record.status != "Paused" {
+                            policy_paused.remove(&id);
+                            continue;
+                        }
+                        let destination = PathBuf::from(&record.download_directory);
+                        if disk_policy.check_async(destination).await.is_err() {
+                            continue;
+                        }
+                        match store.resume_download(&id, now()).await {
+                            Ok(Some(_)) => {
+                                policy_paused.remove(&id);
+                                let _ = events.send(UiEvent::Refresh);
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                error!(%error, job_id = %id, "resume policy-paused download")
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "check policy-paused downloads");
+                    retry_after_error = true;
+                }
+            }
+        }
         loop {
             if shutdown_started.load(Ordering::Acquire) {
                 break;
@@ -7327,7 +7615,10 @@ async fn run_queue_dispatcher(
             if !queue_window.is_some_and(|window| window.allows_now()) {
                 break;
             }
-            let limit = match store.load_max_concurrent_downloads().await {
+            if disk_policy.is_none() || network_policy.is_none() || network_blocked {
+                break;
+            }
+            let mut limit = match store.load_max_concurrent_downloads().await {
                 Ok(limit) => limit,
                 Err(error) => {
                     error!(%error, "read maximum concurrent downloads; using one worker");
@@ -7335,6 +7626,15 @@ async fn run_queue_dispatcher(
                     1
                 }
             };
+            match store.load_scheduled_limits().await {
+                Ok(limits) if limits.active_now() => limit = limit.min(limits.concurrency()),
+                Ok(_) => {}
+                Err(error) => {
+                    error!(%error, "read scheduled limits; delaying dispatch");
+                    retry_after_error = true;
+                    break;
+                }
+            }
             if !can_dispatch_more(workers.len(), limit) {
                 break;
             }
@@ -7363,6 +7663,19 @@ async fn run_queue_dispatcher(
                     break;
                 }
             };
+            if let Some(policy) = disk_policy
+                && policy.min_free_gib() > 0
+            {
+                let destination = PathBuf::from(&pending.download_directory);
+                match policy.check_async(destination).await {
+                    Ok(()) => {}
+                    Err(message) => {
+                        let _ = events.send(UiEvent::Status(message));
+                        policy_blocked = true;
+                        break;
+                    }
+                }
+            }
             let (signal_sender, signal_receiver) = watch::channel(JobSignal::Continue);
             let signal_sender = Arc::new(signal_sender);
             match active_jobs.lock() {
@@ -7469,6 +7782,23 @@ async fn run_queue_dispatcher(
         // Recheck local time while the daily window is closed, including after clock changes.
         let wait_duration = if queue_window
             .is_some_and(|window| window.enabled() && !window.allows_now())
+        {
+            Some(
+                wait_duration
+                    .map_or(Duration::from_secs(30), |delay| delay.min(Duration::from_secs(30))),
+            )
+        } else {
+            wait_duration
+        };
+        let scheduled_window_enabled =
+            store.load_scheduled_limits().await.map(|limits| limits.enabled()).unwrap_or(false);
+        let wait_duration = if policy_blocked
+            || network_blocked
+            || !policy_paused.is_empty()
+            || scheduled_window_enabled
+            || (network_policy.as_ref().is_some_and(|policy| policy.enabled())
+                && !workers.is_empty())
+            || (disk_policy.is_some_and(|policy| policy.min_free_gib() > 0) && !workers.is_empty())
         {
             Some(
                 wait_duration
@@ -7759,6 +8089,16 @@ async fn run_download_job(
             DEFAULT_CONCURRENT_FRAGMENTS
         }
     };
+    let speed_limit = match store.load_scheduled_limits().await {
+        Ok(limits) if limits.active_now() => {
+            limits.effective_speed(active.download_speed_limit_bytes_per_second)
+        }
+        Ok(_) => active.download_speed_limit_bytes_per_second,
+        Err(error) => {
+            error!(%error, job_id = %active.id, "read scheduled speed limit");
+            active.download_speed_limit_bytes_per_second
+        }
+    };
     let download_result = match prepare_recurring_run_output_directory(&active).await {
         Ok(output_directory) => {
             engine
@@ -7773,7 +8113,7 @@ async fn run_download_job(
                     .with_video_quality(active.video_quality)
                     .with_selected_format_id(active.selected_format_id.clone())
                     .with_concurrent_fragments(concurrent_fragments)
-                    .with_download_speed_limit(active.download_speed_limit_bytes_per_second)
+                    .with_download_speed_limit(speed_limit)
                     .with_filename_template(active.filename_template.clone())
                     .with_collision_policy(active.collision_policy, &active.id)
                     .with_video_output_preferences(active.video_codec, active.video_container)

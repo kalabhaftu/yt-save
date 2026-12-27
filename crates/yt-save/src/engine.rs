@@ -23,14 +23,15 @@ use crate::{
     model::{
         AudioFormat, AudioQuality, DEFAULT_FILENAME_TEMPLATE, DownloadMode, FileCollisionPolicy,
         MediaMetadata, SubtitleFormat, VideoCodecPreference, VideoContainer, VideoQuality,
-        download_speed_limit_argument, is_safe_format_id, normalize_download_speed_limit,
-        normalize_subtitle_languages, time_range_seconds, validate_time_range,
-        yt_dlp_output_template,
+        VideoQualityPlan, download_speed_limit_argument, is_safe_format_id,
+        normalize_download_speed_limit, normalize_subtitle_languages, time_range_seconds,
+        validate_time_range, yt_dlp_output_template,
     },
 };
 
 const PROGRESS_PREFIX: &str = "__YT_SAVE_PROGRESS__";
 const OUTPUT_PREFIX: &str = "__YT_SAVE_OUTPUT__";
+const FORMAT_PREFIX: &str = "__YT_SAVE_FORMAT__";
 const SUBTITLE_OUTPUT_PREFIX: &str = "__YT_SAVE_SUBTITLE_OUTPUT__";
 const METADATA_OUTPUT_PREFIX: &str = "__YT_SAVE_METADATA_OUTPUT__";
 const THUMBNAIL_OUTPUT_PREFIX: &str = "__YT_SAVE_THUMBNAIL_OUTPUT__";
@@ -67,6 +68,7 @@ pub(crate) struct DownloadOptions {
     audio_format: AudioFormat,
     audio_quality: AudioQuality,
     video_quality: VideoQuality,
+    video_quality_plan: Option<VideoQualityPlan>,
     subtitle_languages: String,
     subtitle_format: SubtitleFormat,
     include_auto_subtitles: bool,
@@ -94,6 +96,7 @@ impl Default for DownloadOptions {
             audio_format: AudioFormat::default(),
             audio_quality: AudioQuality::default(),
             video_quality: VideoQuality::default(),
+            video_quality_plan: None,
             subtitle_languages: String::new(),
             subtitle_format: SubtitleFormat::default(),
             include_auto_subtitles: false,
@@ -127,6 +130,7 @@ impl DownloadOptions {
             audio_format,
             audio_quality,
             video_quality: VideoQuality::Best,
+            video_quality_plan: None,
             subtitle_languages: "en".to_owned(),
             subtitle_format: SubtitleFormat::Vtt,
             include_auto_subtitles: false,
@@ -180,6 +184,11 @@ impl DownloadOptions {
 
     pub(crate) fn with_video_quality(mut self, video_quality: VideoQuality) -> Self {
         self.video_quality = video_quality;
+        self
+    }
+
+    pub(crate) fn with_video_quality_plan(mut self, plan: Option<VideoQualityPlan>) -> Self {
+        self.video_quality_plan = plan;
         self
     }
 
@@ -274,6 +283,8 @@ impl ProgressUpdate {
 pub struct DownloadResult {
     pub output_path: Option<String>,
     pub chapter_paths: Vec<String>,
+    /// Actual format reported by yt-dlp, without URLs or other request details.
+    pub selected_format: Option<String>,
 }
 
 #[derive(Debug)]
@@ -585,6 +596,7 @@ impl DownloadEngine {
 
         let mut output_path = None;
         let mut chapter_report = None;
+        let mut selected_format = None;
         let mut lines = BufReader::new(stdout).lines();
         let mut stop_signal = JobSignal::Continue;
         loop {
@@ -608,6 +620,9 @@ impl DownloadEngine {
                 line = lines.next_line() => {
                     match line {
                         Ok(Some(line)) => {
+                            if let Some(report) = line.strip_prefix(FORMAT_PREFIX) {
+                                selected_format = parse_selected_format(report);
+                            }
                             if let Some(report) = line.strip_prefix(CHAPTER_OUTPUT_PREFIX) {
                                 chapter_report = Some(report.to_owned());
                             }
@@ -662,6 +677,9 @@ impl DownloadEngine {
         Self::refresh_cookie_lease(cookie_lease.take()).await;
         if stop_signal != JobSignal::Continue {
             while let Some(line) = lines.next_line().await.context("read yt-dlp output")? {
+                if let Some(report) = line.strip_prefix(FORMAT_PREFIX) {
+                    selected_format = parse_selected_format(report);
+                }
                 if let Some(report) = line.strip_prefix(CHAPTER_OUTPUT_PREFIX) {
                     chapter_report = Some(report.to_owned());
                 }
@@ -693,6 +711,7 @@ impl DownloadEngine {
             return Ok(EngineOutcome::Completed(DownloadResult {
                 output_path: chapter_paths.first().cloned(),
                 chapter_paths,
+                selected_format,
             }));
         }
         let output_path = self
@@ -704,6 +723,7 @@ impl DownloadEngine {
         Ok(EngineOutcome::Completed(DownloadResult {
             output_path: Some(output_path),
             chapter_paths: Vec::new(),
+            selected_format,
         }))
     }
 
@@ -1125,6 +1145,14 @@ impl DownloadEngine {
                 command.arg("--remux-video").arg(container);
             }
         }
+        if matches!(options.mode, DownloadMode::Video | DownloadMode::VideoOnly) {
+            command.arg("--no-simulate");
+            command
+                .arg("--print")
+                .arg(format!("before_dl:{FORMAT_PREFIX}%(format_id)j|%(height)j"));
+        }
+        let planned_selector =
+            options.video_quality_plan.as_ref().map(|plan| plan.selector.as_str());
         match options.mode {
             DownloadMode::Video => {
                 command
@@ -1133,6 +1161,7 @@ impl DownloadEngine {
                         options
                             .selected_format_id
                             .as_deref()
+                            .or(planned_selector)
                             .unwrap_or_else(|| options.video_quality.yt_dlp_format()),
                     )
                     .arg("--print")
@@ -1145,6 +1174,7 @@ impl DownloadEngine {
                         options
                             .selected_format_id
                             .as_deref()
+                            .or(planned_selector)
                             .unwrap_or_else(|| options.video_quality.yt_dlp_video_only_format()),
                     )
                     .arg("--print")
@@ -1317,6 +1347,19 @@ where
     } else if !line.trim().is_empty() {
         debug!("yt-dlp emitted status output");
     }
+}
+
+fn parse_selected_format(value: &str) -> Option<String> {
+    let (id, height) = value.split_once('|')?;
+    let id: String = serde_json::from_str(id).ok()?;
+    if !id.split('+').all(is_safe_format_id) || id.len() > 256 {
+        return None;
+    }
+    let height: Option<u32> = serde_json::from_str(height).ok().flatten();
+    Some(match height {
+        Some(height) if height > 0 => format!("{height}p ({id})"),
+        _ => id,
+    })
 }
 
 fn parse_requested_subtitle_path(value: &str) -> Option<String> {

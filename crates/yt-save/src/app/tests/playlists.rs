@@ -51,6 +51,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         audio_format: crate::model::AudioFormat::Opus,
         audio_quality: crate::model::AudioQuality::K192,
         video_quality: crate::model::VideoQuality::P720,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 2_000_000,
     };
 

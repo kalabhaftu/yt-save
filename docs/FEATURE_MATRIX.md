@@ -4,6 +4,10 @@
 
 | Feature | Behavior | Verification and limits |
 | --- | --- | --- |
+| Download inbox | Save, review and remove HTTP(S) links locally before starting a download. | SQLite validation and deduplication are covered. Embedded URL credentials are rejected. Links can contain query tokens, so treat the database as private. |
+| Video fallback | Choose Strict, Lower, or Lower then best for automatic video selection. Inspected formats determine the selector and deviations are reported. | Model fixtures cover known and unknown heights. Explicit format IDs take precedence. Live extractor behavior remains unverified. |
+| Battery scheduling | An optional threshold pauses work on low battery and resumes policy-paused jobs when power permits. | Windows power status is used and unknown status holds work when enabled. Hardware acceptance remains pending. |
+| Bandwidth profiles | Unlimited, Balanced, Slow network, Background and Custom set the per-job cap for new downloads. | SQLite and profile fixtures cover persistence. Parallel jobs have separate caps. |
 | Local conversion | Library converts a local media file to MP3, FLAC, Opus, WAV, MP4 or WebM using bundled FFmpeg. Conversion is cancellable and creates a new file. | Fixed encoder arguments and bounded error reporting are implemented. Actual encoder availability and Windows dialog acceptance remain unverified. Lossy sources cannot regain lost quality. |
 | Partial file inspection | Library scans the configured download folder for partial files and reports possible active-job associations. | Read-only, bounded scan skips links and reparse points. Filename associations can be unknown. No files are deleted. |
 | Clipboard quiet hours | Settings can suppress the floating clipboard popup during a local-time window while retaining in-app review. | Opt-in and persisted. Windows popup and clock-change acceptance remain pending. |

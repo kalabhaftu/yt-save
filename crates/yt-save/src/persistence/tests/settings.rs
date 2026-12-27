@@ -346,6 +346,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         audio_format: AudioFormat::Flac,
         audio_quality: AudioQuality::K192,
         video_quality: VideoQuality::P1440,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 500_000,
     };
     store.set_download_presets(audio_presets, 10).await.unwrap();
@@ -370,6 +371,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         audio_format: AudioFormat::Flac,
         audio_quality: AudioQuality::K192,
         video_quality: VideoQuality::P1440,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 500_000,
     };
     store.set_download_presets(presets, 20).await.unwrap();
@@ -458,6 +460,7 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
         audio_format: AudioFormat::Mp3,
         audio_quality: AudioQuality::K192,
         video_quality: VideoQuality::P720,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: queued_speed_limit,
     };
     store.set_download_presets(older_enqueue_presets, 10).await.unwrap();
@@ -607,6 +610,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
         audio_format: AudioFormat::Opus,
         audio_quality: AudioQuality::K128,
         video_quality: VideoQuality::P480,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 5_000_000,
     };
     let mut job =
@@ -632,6 +636,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
         audio_format: AudioFormat::M4a,
         audio_quality: AudioQuality::K192,
         video_quality: VideoQuality::P720,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 10_000_000,
     };
     let mut paused_job = DownloadRecord::queued(
@@ -662,6 +667,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
         audio_format: AudioFormat::Aac,
         audio_quality: AudioQuality::K320,
         video_quality: VideoQuality::P2160,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 25_000_000,
     };
     store

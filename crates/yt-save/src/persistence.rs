@@ -13,7 +13,7 @@ use crate::{
     model::{
         AudioFormat, AudioQuality, DEFAULT_FILENAME_TEMPLATE, DownloadMode, DownloadPresets,
         DownloadRecord, FileCollisionPolicy, MAX_SAVED_DOWNLOAD_PRESETS, NamedDownloadPreset,
-        SubtitleFormat, VideoCodecPreference, VideoContainer, VideoQuality,
+        SubtitleFormat, VideoCodecPreference, VideoContainer, VideoFallbackPolicy, VideoQuality,
         is_supported_schedule_repeat_interval, normalize_download_speed_limit,
         normalize_filename_template, normalize_saved_download_preset_name, normalized_host_key,
     },
@@ -21,9 +21,12 @@ use crate::{
 
 mod after_queue;
 mod backup;
+mod bandwidth_profile;
+mod battery_policy;
 mod clipboard_quiet_hours;
 mod disk_policy;
 mod downloads;
+mod inbox;
 mod media_archive;
 mod network_policy;
 mod portable_config;
@@ -220,6 +223,7 @@ impl Store {
                     media_identity TEXT,
                     video_codec TEXT NOT NULL DEFAULT 'automatic',
                     video_container TEXT NOT NULL DEFAULT 'automatic',
+                    video_fallback_policy TEXT NOT NULL DEFAULT 'lower',
                     range_start_seconds REAL,
                     range_end_seconds REAL,
                     notes TEXT NOT NULL DEFAULT '',
@@ -244,6 +248,10 @@ impl Store {
                     key TEXT PRIMARY KEY NOT NULL,
                     value TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS download_inbox (
+                    url TEXT PRIMARY KEY NOT NULL,
+                    added_at INTEGER NOT NULL
                  );
                  CREATE TABLE IF NOT EXISTS playlist_subscriptions (
                     id TEXT PRIMARY KEY NOT NULL,
@@ -381,6 +389,7 @@ impl Store {
                 ("media_identity", "TEXT"),
                 ("video_codec", "TEXT NOT NULL DEFAULT 'automatic'"),
                 ("video_container", "TEXT NOT NULL DEFAULT 'automatic'"),
+                ("video_fallback_policy", "TEXT NOT NULL DEFAULT 'lower'"),
                 ("range_start_seconds", "REAL"),
                 ("range_end_seconds", "REAL"),
                 ("notes", "TEXT NOT NULL DEFAULT ''"),
@@ -480,7 +489,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles
+            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -493,7 +502,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
             :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
-            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles
+            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -524,7 +533,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
             video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
             range_end_seconds=excluded.range_end_seconds, embed_metadata=excluded.embed_metadata,
-            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles",
+            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -566,6 +575,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":media_identity": media_archive::media_identity(record),
             ":video_codec": record.video_codec.as_database_value(),
             ":video_container": record.video_container.as_database_value(),
+            ":video_fallback_policy": record.video_fallback_policy.as_database_value(),
             ":range_start": record.range_start_seconds,
             ":range_end": record.range_end_seconds,
             ":embed_metadata": record.embed_metadata,
@@ -669,7 +679,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -721,6 +731,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 split_chapters: row.get(43)?,
                 chapter_paths: serde_json::from_str(&row.get::<_, String>(44)?).unwrap_or_default(),
                 embed_subtitles: row.get(45)?,
+                video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
             })
         })
         .optional()?;
@@ -747,7 +758,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -803,9 +814,18 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             split_chapters: row.get(43)?,
             chapter_paths: serde_json::from_str(&row.get::<_, String>(44)?).unwrap_or_default(),
             embed_subtitles: row.get(45)?,
+            video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+fn video_fallback_policy_from_row(
+    row: &Row<'_>,
+    index: usize,
+) -> rusqlite::Result<VideoFallbackPolicy> {
+    let value: String = row.get(index)?;
+    Ok(VideoFallbackPolicy::from_database_value(&value).unwrap_or_default())
 }
 
 fn video_codec_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<VideoCodecPreference> {

@@ -494,6 +494,7 @@ fn playlist_subscription_auto_queue_items(
             record.audio_format = presets.audio_format;
             record.audio_quality = presets.audio_quality;
             record.video_quality = presets.video_quality;
+            record.video_fallback_policy = presets.video_fallback_policy;
             record.download_speed_limit_bytes_per_second =
                 presets.download_speed_limit_bytes_per_second;
             record.filename_template = filename_template.to_owned();
@@ -1255,6 +1256,8 @@ pub fn run() -> Result<()> {
     let applying_named_download_preset = Arc::new(AtomicBool::new(false));
     let max_concurrent_downloads = runtime.block_on(store.load_max_concurrent_downloads())?;
     let queue_window = runtime.block_on(store.load_queue_window())?;
+    let bandwidth = runtime.block_on(store.load_bandwidth_settings())?;
+    let battery_policy = runtime.block_on(store.load_battery_policy())?;
     let after_queue_actions = runtime.block_on(store.load_after_queue_actions())?;
     let network_policy = runtime.block_on(store.load_network_policy())?;
     let scheduled_limits = runtime.block_on(store.load_scheduled_limits())?;
@@ -1321,11 +1324,19 @@ pub fn run() -> Result<()> {
     window.set_audio_format(download_presets.audio_format.as_database_value().into());
     window.set_audio_quality(download_presets.audio_quality.as_database_value().into());
     window.set_video_quality(download_presets.video_quality.label().into());
+    window.set_video_fallback_policy(
+        video_fallback_label(download_presets.video_fallback_policy).into(),
+    );
     window.set_max_concurrent_downloads(max_concurrent_downloads.to_string().into());
     window.set_queue_window_enabled(queue_window.enabled());
     window.set_network_avoid_metered(network_policy.avoid_metered());
     window.set_network_preferred_profiles(network_policy.preferred_profiles().into());
     window.set_queue_window_start(queue_window.start().into());
+    window.set_bandwidth_profile(bandwidth.profile.label().into());
+    window.set_bandwidth_custom_speed(
+        download_speed_limit_label(bandwidth.custom_bytes_per_second).into(),
+    );
+    window.set_battery_min_percent(battery_policy.min_percent().to_string().into());
     window.set_queue_window_end(queue_window.end().into());
     window.set_after_queue_notification(after_queue_actions.show_notification);
     window.set_after_queue_open_destination(after_queue_actions.open_destination);
@@ -3104,6 +3115,7 @@ pub fn run() -> Result<()> {
             let selected_subscription_id = subscription_id.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(window) = weak.upgrade() {
+                    window.set_show_inbox(false);
                     window.set_show_library(false);
                     window.set_selected_subscription_id(selected_subscription_id.into());
                     window.set_show_subscriptions(true);
@@ -3673,6 +3685,7 @@ pub fn run() -> Result<()> {
             presets.collision_policy = current.collision_policy;
             presets.video_codec = current.video_codec;
             presets.video_container = current.video_container;
+            presets.video_fallback_policy = current.video_fallback_policy;
             presets.embed_metadata = current.embed_metadata;
             presets.embed_subtitles = current.embed_subtitles;
             presets.split_chapters = current.split_chapters;
@@ -3799,6 +3812,7 @@ pub fn run() -> Result<()> {
                     record.audio_format = presets.audio_format;
                     record.audio_quality = presets.audio_quality;
                     record.video_quality = presets.video_quality;
+                    record.video_fallback_policy = presets.video_fallback_policy;
                     record.download_speed_limit_bytes_per_second =
                         presets.download_speed_limit_bytes_per_second;
                     record.filename_template = filename_template.clone();
@@ -4004,6 +4018,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.video_fallback_policy = current.video_fallback_policy;
             download_presets.embed_metadata = current.embed_metadata;
             download_presets.embed_subtitles = current.embed_subtitles;
             download_presets.split_chapters = current.split_chapters;
@@ -4055,6 +4070,7 @@ pub fn run() -> Result<()> {
         record.audio_format = download_presets.audio_format;
         record.audio_quality = download_presets.audio_quality;
         record.video_quality = download_presets.video_quality;
+        record.video_fallback_policy = download_presets.video_fallback_policy;
         record.download_speed_limit_bytes_per_second =
             download_presets.download_speed_limit_bytes_per_second;
         record.subtitle_languages = normalized_subtitle_languages;
@@ -4334,6 +4350,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.video_fallback_policy = current.video_fallback_policy;
             download_presets.embed_metadata = current.embed_metadata;
             download_presets.embed_subtitles = current.embed_subtitles;
             download_presets.split_chapters = current.split_chapters;
@@ -4821,6 +4838,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.video_fallback_policy = current.video_fallback_policy;
             download_presets.embed_metadata = current.embed_metadata;
             download_presets.embed_subtitles = current.embed_subtitles;
             download_presets.split_chapters = current.split_chapters;
@@ -4934,6 +4952,7 @@ pub fn run() -> Result<()> {
                 record.audio_format = download_presets.audio_format;
                 record.audio_quality = download_presets.audio_quality;
                 record.video_quality = download_presets.video_quality;
+                record.video_fallback_policy = download_presets.video_fallback_policy;
                 record.download_speed_limit_bytes_per_second =
                     download_presets.download_speed_limit_bytes_per_second;
                 record.filename_template = filename_template.clone();
@@ -5251,6 +5270,76 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let inbox_store = store.clone();
+    let inbox_window = window.as_weak();
+    let inbox_events = events_tx.clone();
+    let inbox_handle = handle.clone();
+    let open_store = inbox_store.clone();
+    let open_window = inbox_window.clone();
+    let open_events = inbox_events.clone();
+    let open_handle = inbox_handle.clone();
+    window.on_inbox_opened(move || {
+        let store = open_store.clone();
+        let window = open_window.clone();
+        let events = open_events.clone();
+        open_handle.spawn(async move {
+            if let Err(error) = refresh_inbox(&store, window).await {
+                error!(%error, "load download inbox");
+                let _ = events.send(UiEvent::Status(format!("Could not load inbox: {error}")));
+            }
+        });
+    });
+    let add_store = inbox_store.clone();
+    let add_window = inbox_window.clone();
+    let add_events = inbox_events.clone();
+    let add_handle = inbox_handle.clone();
+    window.on_inbox_add_requested(move |value| {
+        let value = value.to_string();
+        let store = add_store.clone();
+        let window = add_window.clone();
+        let events = add_events.clone();
+        add_handle.spawn(async move {
+            match store.add_inbox(value.clone(), now()).await {
+                Ok(()) => {
+                    let refresh = refresh_inbox(&store, window.clone()).await;
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = window.upgrade()
+                            && window.get_inbox_input().as_str() == value
+                        {
+                            window.set_inbox_input("".into());
+                        }
+                    });
+                    if let Err(error) = refresh {
+                        error!(%error, "refresh download inbox");
+                    }
+                    let _ = events.send(UiEvent::Status("Link saved to inbox.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save download inbox link");
+                    let _ = events.send(UiEvent::Status(format!("Could not save link: {error}")));
+                }
+            }
+        });
+    });
+    window.on_inbox_remove_requested(move |value| {
+        let store = inbox_store.clone();
+        let window = inbox_window.clone();
+        let events = inbox_events.clone();
+        inbox_handle.spawn(async move {
+            match store.remove_inbox(value.to_string()).await {
+                Ok(()) => {
+                    if let Err(error) = refresh_inbox(&store, window).await {
+                        error!(%error, "refresh download inbox");
+                    }
+                    let _ = events.send(UiEvent::Status("Link removed from inbox.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "remove download inbox link");
+                    let _ = events.send(UiEvent::Status(format!("Could not remove link: {error}")));
+                }
+            }
+        });
+    });
     let after_queue_store = store.clone();
     let after_queue_events = events_tx.clone();
     let after_queue_handle = handle.clone();
@@ -5278,6 +5367,78 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let bandwidth_store = store.clone();
+    let bandwidth_window = window.as_weak();
+    let bandwidth_events = events_tx.clone();
+    let bandwidth_wake = queue_wake.clone();
+    let bandwidth_handle = handle.clone();
+    window.on_bandwidth_save_requested(move |profile, speed| {
+        let Some(profile) = crate::bandwidth_profile::BandwidthProfile::from_label(&profile) else {
+            return;
+        };
+        let settings = crate::bandwidth_profile::BandwidthSettings {
+            profile,
+            custom_bytes_per_second: crate::model::download_speed_limit_from_label(&speed),
+        };
+        let store = bandwidth_store.clone();
+        let window = bandwidth_window.clone();
+        let events = bandwidth_events.clone();
+        let wake = bandwidth_wake.clone();
+        bandwidth_handle.spawn(async move {
+            match store.set_bandwidth_settings(settings, now()).await {
+                Ok(()) => {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = window.upgrade() {
+                            window.set_download_speed_limit(
+                                download_speed_limit_label(settings.bytes_per_second()).into(),
+                            );
+                        }
+                    });
+                    let _ = events.send(UiEvent::Status(
+                        "Bandwidth profile applied to new downloads.".to_owned(),
+                    ));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save bandwidth profile");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save bandwidth profile: {error}"
+                    )));
+                }
+            }
+        });
+    });
+    let battery_store = store.clone();
+    let battery_events = events_tx.clone();
+    let battery_wake = queue_wake.clone();
+    let battery_handle = handle.clone();
+    window.on_battery_save_requested(move |value| {
+        let policy = value
+            .parse::<u32>()
+            .ok()
+            .and_then(|n| crate::battery_policy::BatteryPolicy::from_percent(n).ok());
+        let Some(policy) = policy else {
+            let _ = battery_events
+                .send(UiEvent::Status("Battery threshold must be 0 or 5–100.".to_owned()));
+            return;
+        };
+        let store = battery_store.clone();
+        let events = battery_events.clone();
+        let wake = battery_wake.clone();
+        battery_handle.spawn(async move {
+            match store.set_battery_policy(policy, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Battery policy saved.".to_owned()));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save battery policy");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save battery policy: {error}")));
+                }
+            }
+        });
+    });
     let queue_window_store = store.clone();
     let queue_window_events = events_tx.clone();
     let queue_window_wake = queue_wake.clone();
@@ -5516,6 +5677,42 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let fallback_state = current_download_presets.clone();
+    let fallback_generation = presets_generation.clone();
+    let fallback_lock = presets_write_lock.clone();
+    let fallback_store = store.clone();
+    let fallback_events = events_tx.clone();
+    let fallback_handle = handle.clone();
+    window.on_video_fallback_save_requested(move |label| {
+        let Some(policy) = video_fallback_from_label(&label) else {
+            return;
+        };
+        let current = match fallback_state.lock() {
+            Ok(mut current) => {
+                current.video_fallback_policy = policy;
+                *current
+            }
+            Err(_) => return,
+        };
+        let generation = fallback_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation_state = fallback_generation.clone();
+        let lock = fallback_lock.clone();
+        let store = fallback_store.clone();
+        let events = fallback_events.clone();
+        fallback_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save video fallback policy");
+                let _ = events.send(UiEvent::Status(format!(
+                    "Could not save video fallback policy: {error}"
+                )));
+            }
+        });
+    });
+
     let subtitle_state = presets_state.clone();
     let subtitle_generation = presets_generation.clone();
     let subtitle_lock = presets_write_lock.clone();
@@ -5795,6 +5992,7 @@ pub fn run() -> Result<()> {
                     presets.collision_policy = current.collision_policy;
                     presets.video_codec = current.video_codec;
                     presets.video_container = current.video_container;
+                    presets.video_fallback_policy = current.video_fallback_policy;
                     presets.range_start_seconds = current.range_start_seconds;
                     presets.range_end_seconds = current.range_end_seconds;
                     presets.embed_metadata = current.embed_metadata;
@@ -6100,6 +6298,9 @@ pub fn run() -> Result<()> {
         window.set_audio_format(preset.presets.audio_format.as_database_value().into());
         window.set_audio_quality(preset.presets.audio_quality.as_database_value().into());
         window.set_video_quality(preset.presets.video_quality.label().into());
+        window.set_video_fallback_policy(
+            video_fallback_label(preset.presets.video_fallback_policy).into(),
+        );
         window.set_download_speed_limit(
             download_speed_limit_label(preset.presets.download_speed_limit_bytes_per_second).into(),
         );
@@ -7781,6 +7982,54 @@ async fn run_queue_dispatcher(
                 }
             }
         }
+        let battery_policy = match store.load_battery_policy().await {
+            Ok(policy) => Some(policy),
+            Err(error) => {
+                error!(%error, "read battery policy; delaying dispatch");
+                retry_after_error = true;
+                None
+            }
+        };
+        let mut battery_blocked = battery_policy.is_none();
+        if let Some(policy) = battery_policy
+            && policy.enabled()
+        {
+            let snapshot = crate::battery_policy::battery_snapshot().await;
+            if let Err(message) = policy.allows(&snapshot) {
+                battery_blocked = true;
+                if !workers.is_empty() {
+                    match store.list_downloads().await {
+                        Ok(records) => {
+                            for record in records.iter().filter(|record| {
+                                matches!(
+                                    record.status.as_str(),
+                                    "Analyzing" | "Downloading" | "Post-processing"
+                                )
+                            }) {
+                                match request_pause_for_active_record(&store, &active_jobs, record)
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        policy_paused.insert(record.id.clone());
+                                        let _ = events.send(UiEvent::Status(format!(
+                                            "{message} Pausing the download."
+                                        )));
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        error!(%error, job_id = %record.id, "pause for battery policy")
+                                    }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            error!(%error, "check active downloads for battery policy");
+                            retry_after_error = true;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(policy) = disk_policy
             && policy.min_free_gib() > 0
             && !workers.is_empty()
@@ -7819,6 +8068,7 @@ async fn run_queue_dispatcher(
             }
         }
         if !network_blocked
+            && !battery_blocked
             && network_policy.is_some()
             && let Some(disk_policy) = disk_policy
             && !policy_paused.is_empty()
@@ -7866,7 +8116,11 @@ async fn run_queue_dispatcher(
             if !queue_window.is_some_and(|window| window.allows_now()) {
                 break;
             }
-            if disk_policy.is_none() || network_policy.is_none() || network_blocked {
+            if disk_policy.is_none()
+                || network_policy.is_none()
+                || network_blocked
+                || battery_blocked
+            {
                 break;
             }
             let mut limit = match store.load_max_concurrent_downloads().await {
@@ -8101,10 +8355,12 @@ async fn run_queue_dispatcher(
             store.load_scheduled_limits().await.map(|limits| limits.enabled()).unwrap_or(false);
         let wait_duration = if policy_blocked
             || network_blocked
+            || battery_blocked
             || !policy_paused.is_empty()
             || scheduled_window_enabled
             || (network_policy.as_ref().is_some_and(|policy| policy.enabled())
                 && !workers.is_empty())
+            || (battery_policy.is_some_and(|policy| policy.enabled()) && !workers.is_empty())
             || (disk_policy.is_some_and(|policy| policy.min_free_gib() > 0) && !workers.is_empty())
         {
             Some(
@@ -8205,6 +8461,7 @@ async fn run_download_job(
 ) -> bool {
     let _ = events.send(UiEvent::Refresh);
 
+    let mut quality_plan = None;
     match engine
         .inspect_with_playlist_index_cancellable(
             &active.url,
@@ -8214,6 +8471,18 @@ async fn run_download_job(
         .await
     {
         Ok(EngineOutcome::Completed(metadata)) => {
+            if active.selected_format_id.is_none() {
+                let plan = crate::model::plan_video_quality(
+                    active.video_quality,
+                    active.video_fallback_policy,
+                    active.download_mode,
+                    &metadata.formats,
+                );
+                if let Some(message) = &plan.explanation {
+                    let _ = events.send(UiEvent::Status(message.clone()));
+                }
+                quality_plan = Some(plan);
+            }
             if *signal_receiver.borrow() != JobSignal::Continue {
                 finish_requested_stop(active, store, events).await;
                 return false;
@@ -8430,6 +8699,7 @@ async fn run_download_job(
                         active.audio_quality,
                     )
                     .with_video_quality(active.video_quality)
+                    .with_video_quality_plan(quality_plan)
                     .with_selected_format_id(active.selected_format_id.clone())
                     .with_concurrent_fragments(concurrent_fragments)
                     .with_download_speed_limit(speed_limit)
@@ -8474,6 +8744,10 @@ async fn run_download_job(
     let mut final_record = progress_task.await.unwrap_or_else(|_| active.clone());
     let (downloaded_successfully, canceled, paused, mut status_message) = match download_result {
         Ok(EngineOutcome::Completed(result)) => {
+            if let Some(format) = &result.selected_format {
+                info!(job_id = %active.id, format = %format, "download selected format");
+                let _ = events.send(UiEvent::Status(format!("Selected format: {format}")));
+            }
             final_record.status = "Completed".to_owned();
             final_record.progress = 100.0;
             final_record.output_path = result.output_path;
@@ -8774,6 +9048,17 @@ fn validate_url(value: &str) -> std::result::Result<String, String> {
     Ok(parsed.to_string())
 }
 
+async fn refresh_inbox(store: &Store, window: slint::Weak<MainWindow>) -> Result<()> {
+    let links = store.list_inbox().await?;
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            let links = links.into_iter().map(SharedString::from).collect::<Vec<_>>();
+            window.set_inbox_links(ModelRc::new(VecModel::from(links)));
+        }
+    });
+    Ok(())
+}
+
 const MAX_BATCH_URLS: usize = 100;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8859,6 +9144,7 @@ fn queued_batch_record(
     record.audio_format = settings.presets.audio_format;
     record.audio_quality = settings.presets.audio_quality;
     record.video_quality = settings.presets.video_quality;
+    record.video_fallback_policy = settings.presets.video_fallback_policy;
     record.filename_template = settings.filename_template.clone();
     record.download_speed_limit_bytes_per_second =
         settings.presets.download_speed_limit_bytes_per_second;
@@ -9264,6 +9550,7 @@ async fn filter_duplicate_records(
                     && other.audio_format == record.audio_format
                     && other.audio_quality == record.audio_quality
                     && other.video_quality == record.video_quality
+                    && other.video_fallback_policy == record.video_fallback_policy
                     && other.video_codec == record.video_codec
                     && other.video_container == record.video_container
                     && other.embed_subtitles == record.embed_subtitles
@@ -9362,6 +9649,25 @@ fn video_container_label(container: VideoContainer) -> &'static str {
     }
 }
 
+fn video_fallback_label(policy: crate::model::VideoFallbackPolicy) -> &'static str {
+    use crate::model::VideoFallbackPolicy::*;
+    match policy {
+        Strict => "Strict",
+        Lower => "Lower",
+        LowerThenBest => "Lower then best",
+    }
+}
+
+fn video_fallback_from_label(label: &str) -> Option<crate::model::VideoFallbackPolicy> {
+    use crate::model::VideoFallbackPolicy::*;
+    match label {
+        "Strict" => Some(Strict),
+        "Lower" => Some(Lower),
+        "Lower then best" => Some(LowerThenBest),
+        _ => None,
+    }
+}
+
 fn video_container_from_label(label: &str) -> Option<VideoContainer> {
     match label {
         "Automatic" => Some(VideoContainer::Automatic),
@@ -9440,6 +9746,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.audio_format = completed.audio_format;
     next.audio_quality = completed.audio_quality;
     next.video_quality = completed.video_quality;
+    next.video_fallback_policy = completed.video_fallback_policy;
     next.selected_format_id = completed.selected_format_id.clone();
     next.download_speed_limit_bytes_per_second = completed.download_speed_limit_bytes_per_second;
     next.filename_template = completed.filename_template.clone();

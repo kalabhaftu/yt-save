@@ -315,6 +315,42 @@ pub enum VideoQuality {
     Lowest,
 }
 
+/// Controls how automatic video selection handles an unavailable requested height.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoFallbackPolicy {
+    Strict,
+    #[default]
+    Lower,
+    LowerThenBest,
+}
+
+impl VideoFallbackPolicy {
+    pub fn as_database_value(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Lower => "lower",
+            Self::LowerThenBest => "lower_then_best",
+        }
+    }
+
+    pub fn from_database_value(value: &str) -> Option<Self> {
+        match value {
+            "strict" => Some(Self::Strict),
+            "lower" => Some(Self::Lower),
+            "lower_then_best" => Some(Self::LowerThenBest),
+            _ => None,
+        }
+    }
+}
+
+/// A selector and explanation based on the inspected formats. Explicit format IDs bypass this plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoQualityPlan {
+    pub selector: String,
+    pub explanation: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoCodecPreference {
@@ -422,6 +458,18 @@ impl VideoQuality {
         }
     }
 
+    pub fn height(self) -> Option<u32> {
+        match self {
+            Self::P2160 => Some(2160),
+            Self::P1440 => Some(1440),
+            Self::P1080 => Some(1080),
+            Self::P720 => Some(720),
+            Self::P480 => Some(480),
+            Self::P360 => Some(360),
+            Self::Best | Self::Lowest => None,
+        }
+    }
+
     pub fn yt_dlp_format(self) -> &'static str {
         match self {
             Self::Best => "bv*+ba/b",
@@ -514,6 +562,8 @@ pub struct DownloadPresets {
     pub audio_format: AudioFormat,
     pub audio_quality: AudioQuality,
     pub video_quality: VideoQuality,
+    #[serde(default)]
+    pub video_fallback_policy: VideoFallbackPolicy,
     pub download_speed_limit_bytes_per_second: u64,
 }
 
@@ -768,6 +818,7 @@ impl DownloadPresets {
             video_quality: video_quality
                 .and_then(VideoQuality::from_database_value)
                 .unwrap_or_default(),
+            video_fallback_policy: VideoFallbackPolicy::default(),
             download_speed_limit_bytes_per_second: download_speed_limit_from_database(
                 download_speed_limit,
             ),
@@ -800,6 +851,7 @@ impl DownloadPresets {
             audio_format: AudioFormat::from_database_value(audio_format).unwrap_or_default(),
             audio_quality: AudioQuality::from_database_value(audio_quality).unwrap_or_default(),
             video_quality: VideoQuality::from_ui_label(video_quality).unwrap_or_default(),
+            video_fallback_policy: VideoFallbackPolicy::default(),
             download_speed_limit_bytes_per_second: 0,
         }
     }
@@ -925,6 +977,80 @@ impl MediaFormatOption {
             self.id, extension, resolution, streams, codecs
         )
     }
+}
+
+/// Plan automatic video selection using the inspected stream inventory. Unknown inventories
+/// retain yt-dlp's original selector. A strict request selects exactly the requested height.
+/// The fallback never exceeds the requested height unless LowerThenBest is enabled.
+pub fn plan_video_quality(
+    quality: VideoQuality,
+    policy: VideoFallbackPolicy,
+    mode: DownloadMode,
+    formats: &[MediaFormatOption],
+) -> VideoQualityPlan {
+    let video_only = mode == DownloadMode::VideoOnly;
+    let original = || VideoQualityPlan {
+        selector: if video_only {
+            quality.yt_dlp_video_only_format().to_owned()
+        } else {
+            quality.yt_dlp_format().to_owned()
+        },
+        explanation: None,
+    };
+    if !matches!(mode, DownloadMode::Video | DownloadMode::VideoOnly) {
+        return original();
+    }
+    let Some(requested) = quality.height() else { return original() };
+    let has_audio_only =
+        formats.iter().any(|format| format.audio_codec.is_some() && format.video_codec.is_none());
+    let heights = formats
+        .iter()
+        .filter(|format| {
+            format.video_codec.is_some()
+                && if video_only {
+                    format.audio_codec.is_none()
+                } else {
+                    format.audio_codec.is_some() || has_audio_only
+                }
+        })
+        .filter_map(|format| format.height.filter(|height| *height > 0));
+    let heights: Vec<u32> = heights.collect();
+    let selector = |height: u32| {
+        if video_only {
+            format!("bestvideo[height={height}]")
+        } else {
+            format!("bestvideo[height={height}]+bestaudio/best[height={height}]")
+        }
+    };
+    if policy == VideoFallbackPolicy::Strict {
+        return VideoQualityPlan { selector: selector(requested), explanation: None };
+    }
+    if heights.contains(&requested) {
+        return VideoQualityPlan { selector: selector(requested), explanation: None };
+    }
+    if heights.is_empty() {
+        return original();
+    }
+    if let Some(height) = heights.iter().copied().filter(|height| *height < requested).max() {
+        return VideoQualityPlan {
+            selector: selector(height),
+            explanation: Some(format!(
+                "{requested}p is unavailable. Using the best compatible lower resolution, {height}p."
+            )),
+        };
+    }
+    if policy == VideoFallbackPolicy::LowerThenBest && !heights.is_empty() {
+        let best = if video_only { "bestvideo" } else { "bv*+ba/b" };
+        return VideoQualityPlan {
+            selector: best.to_owned(),
+            explanation: Some(format!(
+                "No compatible resolution at or below {requested}p is available. Using the best available format."
+            )),
+        };
+    }
+    // Keep an exact selector when no compatible lower stream is known. This also
+    // lets yt-dlp resolve formats whose height was absent from the inspection.
+    VideoQualityPlan { selector: selector(requested), explanation: None }
 }
 
 pub fn format_is_available(
@@ -1195,6 +1321,7 @@ pub struct DownloadRecord {
     pub audio_format: AudioFormat,
     pub audio_quality: AudioQuality,
     pub video_quality: VideoQuality,
+    pub video_fallback_policy: VideoFallbackPolicy,
     /// Media-specific yt-dlp format ID; never stores its signed stream URL.
     pub selected_format_id: Option<String>,
     /// Maximum transfer rate captured when the queue item was added; zero means unlimited.
@@ -1278,6 +1405,7 @@ impl DownloadRecord {
             audio_format: AudioFormat::Original,
             audio_quality: AudioQuality::Best,
             video_quality: VideoQuality::Best,
+            video_fallback_policy: VideoFallbackPolicy::default(),
             selected_format_id: None,
             download_speed_limit_bytes_per_second: 0,
             download_directory: String::new(),
@@ -1908,5 +2036,81 @@ mod tests {
             normalize_filename_template("  {title} [{id}]  "),
             Ok(DEFAULT_FILENAME_TEMPLATE.to_owned())
         );
+    }
+}
+
+#[cfg(test)]
+mod video_fallback_tests {
+    use super::*;
+
+    fn video(height: u32, audio: bool) -> MediaFormatOption {
+        MediaFormatOption {
+            id: height.to_string(),
+            extension: "mp4".into(),
+            width: None,
+            height: Some(height),
+            fps: None,
+            size_bytes: None,
+            size_is_estimate: false,
+            video_codec: Some("avc1".into()),
+            audio_codec: audio.then(|| "aac".into()),
+        }
+    }
+
+    #[test]
+    fn automatic_video_fallback_respects_requested_height_and_policy() {
+        let formats = vec![video(720, true), video(1080, true), video(1440, true)];
+        let exact = plan_video_quality(
+            VideoQuality::P1080,
+            VideoFallbackPolicy::Lower,
+            DownloadMode::Video,
+            &formats,
+        );
+        assert!(exact.selector.contains("height=1080"));
+        assert!(exact.explanation.is_none());
+        let lower = plan_video_quality(
+            VideoQuality::P1440,
+            VideoFallbackPolicy::Lower,
+            DownloadMode::Video,
+            &formats[..2],
+        );
+        assert!(lower.selector.contains("height=1080"));
+        assert!(lower.explanation.unwrap().contains("1080p"));
+        let strict = plan_video_quality(
+            VideoQuality::P1440,
+            VideoFallbackPolicy::Strict,
+            DownloadMode::Video,
+            &formats[..2],
+        );
+        assert!(strict.selector.contains("height=1440"));
+        assert!(strict.explanation.is_none());
+        let higher = plan_video_quality(
+            VideoQuality::P720,
+            VideoFallbackPolicy::LowerThenBest,
+            DownloadMode::Video,
+            &formats[1..],
+        );
+        assert_eq!(higher.selector, "bv*+ba/b");
+        assert!(higher.explanation.is_some());
+        let unknown = plan_video_quality(
+            VideoQuality::P720,
+            VideoFallbackPolicy::Strict,
+            DownloadMode::Video,
+            &[],
+        );
+        assert!(unknown.selector.contains("height=720"));
+    }
+
+    #[test]
+    fn video_only_fallback_rejects_muxed_formats() {
+        let formats = vec![video(1080, true), video(720, false)];
+        let plan = plan_video_quality(
+            VideoQuality::P1080,
+            VideoFallbackPolicy::Lower,
+            DownloadMode::VideoOnly,
+            &formats,
+        );
+        assert_eq!(plan.selector, "bestvideo[height=720]");
+        assert!(plan.explanation.is_some());
     }
 }

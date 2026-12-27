@@ -729,6 +729,7 @@ async fn startup_requeues_saved_and_interrupted_downloads() {
         audio_format: AudioFormat::Flac,
         audio_quality: AudioQuality::K320,
         video_quality: VideoQuality::P1440,
+        video_fallback_policy: Default::default(),
         download_speed_limit_bytes_per_second: 2_000_000,
     };
     store

@@ -11,6 +11,8 @@ use tracing_subscriber::fmt::writer::MakeWriter;
 
 mod app;
 mod app_update;
+mod bandwidth_profile;
+mod battery_policy;
 mod clipboard_monitor;
 mod cookie_auth;
 mod dependencies;

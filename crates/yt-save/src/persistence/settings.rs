@@ -237,6 +237,11 @@ impl Store {
                     .as_deref()
                     .and_then(FileCollisionPolicy::from_database_value)
                     .unwrap_or_default();
+                presets.video_fallback_policy =
+                    setting_value(connection, "new_download_video_fallback_policy")?
+                        .as_deref()
+                        .and_then(crate::model::VideoFallbackPolicy::from_database_value)
+                        .unwrap_or_default();
                 presets.video_codec = setting_value(connection, "new_download_video_codec")?
                     .as_deref()
                     .and_then(VideoCodecPreference::from_database_value)
@@ -875,6 +880,7 @@ impl Store {
                         ('new_download_speed_limit_bytes_per_second', :speed_limit, :updated),
                         ('download_collision_policy', :collision_policy, :updated),
                         ('new_download_video_codec', :video_codec, :updated),
+                        ('new_download_video_fallback_policy', :video_fallback_policy, :updated),
                         ('new_download_video_container', :video_container, :updated),
                         ('new_download_range_start', :range_start, :updated),
                         ('new_download_range_end', :range_end, :updated),
@@ -892,6 +898,7 @@ impl Store {
                         ":speed_limit": speed_limit,
                         ":collision_policy": presets.collision_policy.as_database_value(),
                         ":video_codec": presets.video_codec.as_database_value(),
+                        ":video_fallback_policy": presets.video_fallback_policy.as_database_value(),
                         ":video_container": presets.video_container.as_database_value(),
                         ":range_start": presets.range_start_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),

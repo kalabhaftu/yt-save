@@ -145,6 +145,7 @@ impl Store {
                     ("download_collision_policy", downloads.collision_policy.as_database_value().to_owned()),
                     ("new_download_video_codec", downloads.video_codec.as_database_value().to_owned()),
                     ("new_download_video_container", downloads.video_container.as_database_value().to_owned()),
+                    ("new_download_video_fallback_policy", downloads.video_fallback_policy.as_database_value().to_owned()),
                     ("new_download_range_start", downloads.range_start_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_range_end", downloads.range_end_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_embed_metadata", downloads.embed_metadata.to_string()),

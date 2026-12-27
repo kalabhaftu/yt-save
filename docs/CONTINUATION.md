@@ -29,6 +29,11 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 ## Latest implementation
 
+- The local download inbox saves HTTP(S) links for review. It rejects embedded credentials and caps saved links at 500. Query strings may contain sensitive tokens, so the database should remain private.
+- Automatic video selection supports strict, lower-resolution and lower-then-best policies. It reports deviations and the selected format. Explicit format IDs retain precedence.
+- Optional Windows battery scheduling pauses at or below a configured threshold and resumes policy-paused jobs when conditions permit. Unknown power status holds work when enabled.
+- Bandwidth profiles set per-job caps for new downloads. Custom speeds use the existing bounded choices.
+
 - Library conversion creates a new MP3, FLAC, Opus, WAV, MP4 or WebM file using bundled FFmpeg. It supports cancellation and bounded diagnostics. Encoder availability and Windows dialog behavior still need acceptance.
 - A read-only partial-file inspector reports bounded scans and possible queue associations. It never deletes files.
 - Clipboard quiet hours suppress floating popups while preserving in-app review. Optional after-queue notification, folder opening and Windows sound actions run after a successful queue drains.
@@ -47,6 +52,8 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 - Updated Rust dependencies address the previously reported vulnerabilities. The Windows-target cargo-deny advisory check passes with maintenance and yanked-package warnings. License and source checks pass. These warnings remain visible in CI.
 
 ## Verification and next work
+
+The latest release suite passed with 271 passed, 0 failed and 1 ignored live-network test. Release Clippy passed. A final change copied the fallback setting into all enqueue paths after the release suite started, and Clippy checked that change. Battery hardware behavior, live fallback selection and inbox interaction still need Windows acceptance. GitHub CI and the security audit passed for dc01d74.
 
 The current release suite passed with 263 passed, 0 failed and 1 ignored live-network test. All 14 Python tests and release Clippy passed. The preceding pushed commit 19720a3 passed GitHub CI and the security audit. Windows interactive conversion, queue actions and subscription dashboard acceptance remain pending.
 

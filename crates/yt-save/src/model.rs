@@ -1258,6 +1258,107 @@ fn reported_media_size(value: &serde_json::Value) -> Option<u64> {
 
 /// Returns the normalized hostname for an HTTP(S) URL, excluding scheme and port.
 ///
+/// Default behavior for a matching website. None of these actions starts a download
+/// without an explicit queue action from the user.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DownloadIntent {
+    /// Review individual media and open the picker for detected playlists.
+    #[default]
+    Automatic,
+    Review,
+    Audio,
+    Video,
+    PlaylistPicker,
+    /// Save the URL to the inbox for later review.
+    QueueOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadIntentRule {
+    /// Canonical hostname, without a scheme, port, path or wildcard.
+    pub host: String,
+    #[serde(default)]
+    pub include_subdomains: bool,
+    pub intent: DownloadIntent,
+}
+
+pub const MAX_DOWNLOAD_INTENT_RULES: usize = 64;
+
+pub fn default_download_intent_rules() -> Vec<DownloadIntentRule> {
+    vec![DownloadIntentRule {
+        host: "music.youtube.com".to_owned(),
+        include_subdomains: false,
+        intent: DownloadIntent::Audio,
+    }]
+}
+
+/// Accept a hostname or an HTTP(S) URL, retaining only its canonical host.
+pub fn normalize_download_intent_rules(
+    rules: Vec<DownloadIntentRule>,
+) -> Result<Vec<DownloadIntentRule>, String> {
+    if rules.len() > MAX_DOWNLOAD_INTENT_RULES {
+        return Err(format!("Use at most {MAX_DOWNLOAD_INTENT_RULES} website rules."));
+    }
+    let mut normalized: Vec<DownloadIntentRule> = Vec::new();
+    for mut rule in rules {
+        let value = rule.host.trim();
+        if value.is_empty() || value.len() > 2048 {
+            return Err("Enter a valid website hostname.".into());
+        }
+        let candidate =
+            if value.contains("://") { value.to_owned() } else { format!("https://{value}") };
+        let url = url::Url::parse(&candidate).map_err(|_| "Enter a valid website hostname.")?;
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("Use an HTTP or HTTPS website without embedded credentials.".into());
+        }
+        let host = url
+            .host_str()
+            .ok_or("Enter a valid website hostname.")?
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        if host.is_empty() || host.contains('*') || host.len() > 253 {
+            return Err("Enter a valid website hostname.".into());
+        }
+        if normalized.iter().any(|existing| existing.host == host) {
+            return Err(format!("A rule already exists for {host}."));
+        }
+        rule.host = host;
+        normalized.push(rule);
+    }
+    Ok(normalized)
+}
+
+/// Resolve the most specific matching host. Playlist detection is supplied by yt-dlp,
+/// so arbitrary URL query parameters never force a playlist action.
+pub fn resolve_download_intent(
+    url: &str,
+    rules: &[DownloadIntentRule],
+    is_playlist: Option<bool>,
+) -> DownloadIntent {
+    let host = normalized_host_key(url).map(|host| host.trim_end_matches('.').to_ascii_lowercase());
+    let rule = host.as_deref().and_then(|host| {
+        rules
+            .iter()
+            .filter(|rule| {
+                host == rule.host
+                    || (rule.include_subdomains
+                        && host
+                            .strip_suffix(&rule.host)
+                            .is_some_and(|prefix| prefix.ends_with('.')))
+            })
+            .max_by_key(|rule| rule.host.len())
+    });
+    match rule.map_or(DownloadIntent::Automatic, |rule| rule.intent) {
+        DownloadIntent::Automatic if is_playlist == Some(true) => DownloadIntent::PlaylistPicker,
+        DownloadIntent::Automatic => DownloadIntent::Review,
+        intent => intent,
+    }
+}
+
 /// `url::Url` canonicalizes domain names (including case and IDNs) and host strings. Keeping only
 /// the host lets downloads from HTTP and HTTPS, or different ports on the same host, share a site
 /// concurrency bucket.
@@ -2112,5 +2213,63 @@ mod video_fallback_tests {
         );
         assert_eq!(plan.selector, "bestvideo[height=720]");
         assert!(plan.explanation.is_some());
+    }
+}
+
+#[cfg(test)]
+mod download_intent_tests {
+    use super::*;
+
+    #[test]
+    fn rules_match_only_host_boundaries_and_prefer_specific_rules() {
+        let rules = normalize_download_intent_rules(vec![
+            DownloadIntentRule {
+                host: "https://EXAMPLE.com/path".into(),
+                include_subdomains: true,
+                intent: DownloadIntent::QueueOnly,
+            },
+            DownloadIntentRule {
+                host: "music.example.com".into(),
+                include_subdomains: false,
+                intent: DownloadIntent::Audio,
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            resolve_download_intent("https://music.example.com/watch", &rules, None),
+            DownloadIntent::Audio
+        );
+        assert_eq!(
+            resolve_download_intent("https://other.example.com/watch", &rules, None),
+            DownloadIntent::QueueOnly
+        );
+        assert_eq!(
+            resolve_download_intent("https://notexample.com/watch", &rules, None),
+            DownloadIntent::Review
+        );
+        assert_eq!(
+            resolve_download_intent("https://example.com.evil.test/watch", &rules, Some(true)),
+            DownloadIntent::PlaylistPicker
+        );
+    }
+
+    #[test]
+    fn invalid_and_duplicate_hosts_are_rejected() {
+        for host in ["", "file:///a", "https://user:pass@example.com", "*.example.com"] {
+            assert!(
+                normalize_download_intent_rules(vec![DownloadIntentRule {
+                    host: host.into(),
+                    include_subdomains: false,
+                    intent: DownloadIntent::Review,
+                }])
+                .is_err()
+            );
+        }
+        let rule = DownloadIntentRule {
+            host: "EXAMPLE.com".into(),
+            include_subdomains: false,
+            intent: DownloadIntent::Video,
+        };
+        assert!(normalize_download_intent_rules(vec![rule.clone(), rule]).is_err());
     }
 }

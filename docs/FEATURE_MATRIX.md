@@ -4,6 +4,10 @@
 
 | Feature | Behavior | Verification and limits |
 | --- | --- | --- |
+| Quiet mode | Optional daily window limits new jobs to one concurrent download and at most 500 KB/s per job. Suppresses clipboard popups and completion sounds and notifications. | Policy fixtures cover limits. Existing jobs retain their original limits. Errors remain visible. |
+| Clipboard history | Explicitly opt in to save recognized media links locally, select and batch queue them from Inbox, or clear them. | A separate local SQLite file excludes links from ordinary backups. Recognition is conservative and rejects common credential parameters. Clipboard monitoring must also be enabled. |
+| Website intent | Edit host rules in Inbox. Analyze can default music links to audio or save matching links to Inbox. | Host matching and persistence have fixtures. Rules use exact hosts unless subdomains are enabled. Explicit queueing from Inbox bypasses the save-to-inbox rule. |
+| Queue transfer estimate | The queue shows an approximate transfer time from observed speed and known sizes. | Unknown sizes, paused work and processing suppress the estimate. It excludes processing time and can change with throughput. |
 | Download inbox | Save, review and remove HTTP(S) links locally before starting a download. | SQLite validation and deduplication are covered. Embedded URL credentials are rejected. Links can contain query tokens, so treat the database as private. |
 | Video fallback | Choose Strict, Lower, or Lower then best for automatic video selection. Inspected formats determine the selector and deviations are reported. | Model fixtures cover known and unknown heights. Explicit format IDs take precedence. Live extractor behavior remains unverified. |
 | Battery scheduling | An optional threshold pauses work on low battery and resumes policy-paused jobs when power permits. | Windows power status is used and unknown status holds work when enabled. Hardware acceptance remains pending. |

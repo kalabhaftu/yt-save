@@ -149,7 +149,7 @@ fn windows_snapshot() -> NetworkSnapshot {
         if connectivity != NetworkConnectivityLevel::InternetAccess {
             return Ok(NetworkSnapshot::Unknown);
         }
-        let name = profile.ProfileName()?.to_string();
+        let name = profile.ProfileName()?.to_string_lossy();
         let cost = match profile.GetConnectionCost() {
             Ok(cost) => {
                 let kind = cost.NetworkCostType()?;

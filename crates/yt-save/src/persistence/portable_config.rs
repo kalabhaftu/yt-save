@@ -11,6 +11,8 @@ const MAX_CONFIG_BYTES: usize = 64 * 1024;
 struct PortableConfiguration {
     version: u32,
     downloads: DownloadPresets,
+    #[serde(default = "crate::model::default_download_intent_rules")]
+    download_intent_rules: Vec<crate::model::DownloadIntentRule>,
     organize_media_folders: bool,
     group_downloads_by_site: bool,
     skip_duplicate_media: bool,
@@ -49,6 +51,8 @@ impl PortableConfiguration {
             (1..=MAX_CONCURRENT_DOWNLOADS).contains(&self.max_concurrent_downloads),
             "invalid download concurrency"
         );
+        crate::model::normalize_download_intent_rules(self.download_intent_rules.clone())
+            .map_err(anyhow::Error::msg)?;
         anyhow::ensure!(self.queue_window.is_valid(), "invalid queue window");
         anyhow::ensure!(self.scheduled_limits.is_valid(), "invalid scheduled limits");
         anyhow::ensure!(self.disk_policy.is_valid(), "invalid disk policy");
@@ -104,6 +108,7 @@ impl Store {
         let config = PortableConfiguration {
             version: FORMAT_VERSION,
             downloads: self.load_download_presets().await?,
+            download_intent_rules: self.load_download_intent_rules().await?,
             organize_media_folders: self.load_organize_media_folders().await?,
             group_downloads_by_site: self.load_group_downloads_by_site().await?,
             skip_duplicate_media: self.load_skip_duplicate_media().await?,
@@ -141,6 +146,9 @@ impl Store {
                 let disk_policy = serde_json::to_string(&config.disk_policy)
                     .context("serialize imported disk policy")?;
                 let mut values = downloads.database_values().into_iter().collect::<Vec<_>>();
+                let rules = crate::model::normalize_download_intent_rules(config.download_intent_rules)
+                    .map_err(anyhow::Error::msg)?;
+                values.push(("download_intent_rules", serde_json::to_string(&rules)?));
                 values.extend([
                     ("download_collision_policy", downloads.collision_policy.as_database_value().to_owned()),
                     ("new_download_video_codec", downloads.video_codec.as_database_value().to_owned()),

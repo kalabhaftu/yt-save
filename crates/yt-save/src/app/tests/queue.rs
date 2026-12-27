@@ -435,6 +435,25 @@ fn queue_rows_show_execution_positions_and_only_report_known_remaining_sizes() {
 }
 
 #[test]
+fn queue_transfer_estimate_requires_observed_speed_and_known_sizes() {
+    let mut active = DownloadRecord::queued("active".into(), "https://example.test/a".into(), 1);
+    active.status = "Downloading".into();
+    active.total_bytes = Some(120_000);
+    active.downloaded_bytes = Some(60_000);
+    active.speed_bytes_per_second = Some(1_000.0);
+    let mut queued = DownloadRecord::queued("queued".into(), "https://example.test/b".into(), 2);
+    queued.total_bytes = Some(60_000);
+    assert_eq!(
+        queue_transfer_estimate(&[active.clone(), queued.clone()]).as_deref(),
+        Some("~2 min transfer")
+    );
+    queued.total_bytes = None;
+    assert!(queue_transfer_estimate(&[active.clone(), queued]).is_none());
+    active.speed_bytes_per_second = Some(f64::NAN);
+    assert!(queue_transfer_estimate(&[active]).is_none());
+}
+
+#[test]
 fn row_view_shows_terminal_error_before_saved_progress() {
     let mut record =
         DownloadRecord::queued("canceling".to_owned(), "https://example.test/media".to_owned(), 10);

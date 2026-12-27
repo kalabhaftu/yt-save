@@ -29,6 +29,11 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 ## Latest implementation
 
+- Quiet mode caps newly started jobs at one concurrent transfer and 500 KB/s per job during an optional daily window. It suppresses clipboard popups and completion sound/notification.
+- Opt-in clipboard media history is stored in a separate local SQLite file, excluded from ordinary backups. Inbox supports selecting links for batch queueing and clearing history.
+- Website intent rules can be edited in Inbox. Analyze supports audio defaults and saving links to Inbox. Explicit review from Inbox bypasses the save-to-inbox rule.
+- Queue transfer estimates use observed throughput and known sizes, and omit processing time.
+
 - The local download inbox saves HTTP(S) links for review. It rejects embedded credentials and caps saved links at 500. Query strings may contain sensitive tokens, so the database should remain private.
 - Automatic video selection supports strict, lower-resolution and lower-then-best policies. It reports deviations and the selected format. Explicit format IDs retain precedence.
 - Optional Windows battery scheduling pauses at or below a configured threshold and resumes policy-paused jobs when conditions permit. Unknown power status holds work when enabled.
@@ -52,6 +57,8 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 - Updated Rust dependencies address the previously reported vulnerabilities. The Windows-target cargo-deny advisory check passes with maintenance and yanked-package warnings. License and source checks pass. These warnings remain visible in CI.
 
 ## Verification and next work
+
+The latest release suite passed with 279 passed and 1 ignored live-network test. Release Clippy passed. A final Inbox review override was added during compilation and checked by Clippy. Main CI and the security audit passed for 6b4572a. A separate Dependabot pull request exposed a Windows HSTRING compatibility issue, corrected with loss-tolerant conversion. Windows interaction remains unverified for the new controls.
 
 The latest release suite passed with 271 passed, 0 failed and 1 ignored live-network test. Release Clippy passed. A final change copied the fallback setting into all enqueue paths after the release suite started, and Clippy checked that change. Battery hardware behavior, live fallback selection and inbox interaction still need Windows acceptance. GitHub CI and the security audit passed for dc01d74.
 

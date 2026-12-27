@@ -1,4 +1,4 @@
-import { CheckBox, ComboBox, LineEdit, ListView, TextEdit } from "std-widgets.slint";
+import { CheckBox, ComboBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 
 struct DownloadRowData {
     id: string,
@@ -55,6 +55,11 @@ struct PlaylistSubscriptionEntryRowData {
     detail: string,
     state: string,
     selectable: bool,
+    selected: bool,
+}
+
+struct ClipboardHistoryRow {
+    url: string,
     selected: bool,
 }
 
@@ -194,14 +199,30 @@ export component MainWindow inherits Window {
     in-out property <string> bandwidth-custom-speed: "Unlimited";
     in-out property <string> battery-min-percent: "0";
     in-out property <string> video-fallback-policy: "Lower";
+    in-out property <bool> quiet-enabled: false;
+    in-out property <bool> quiet-window-enabled: false;
+    in-out property <string> quiet-start: "22:00";
+    in-out property <string> quiet-end: "07:00";
+    callback quiet-save-requested(bool, bool, string, string);
     callback bandwidth-save-requested(string, string);
     callback battery-save-requested(string);
     callback video-fallback-save-requested(string);
     in property <[string]> inbox-links: [];
+    in property <[ClipboardHistoryRow]> clipboard-history-links: [];
+    in-out property <bool> clipboard-history-enabled: false;
+    in-out property <int> clipboard-history-selected: 0;
+    in-out property <string> intent-rules-json: "[]";
+    in-out property <bool> show-intent-editor: false;
+    callback clipboard-history-save-requested(bool);
+    callback clipboard-history-clear-requested();
+    callback clipboard-history-select-requested(string, bool);
+    callback clipboard-history-queue-requested();
+    callback intent-rules-save-requested(string);
     in-out property <string> inbox-input: "";
     callback inbox-opened();
     callback inbox-add-requested(string);
     callback inbox-remove-requested(string);
+    callback inbox-review-requested(string);
     in-out property <string> selected-subscription-id: "";
     in-out property <string> selected-subscription-title: "";
     in-out property <string> selected-subscription-details: "Choose a saved playlist to review its archive.";
@@ -1462,11 +1483,45 @@ export component MainWindow inherits Window {
                     spacing: 14px;
                     Text { text: "Download inbox"; color: #f2f3f8; font-size: 27px; font-weight: 700; }
                     Text { text: "Save media links locally for review. Links are only downloaded after you queue them."; color: #8c94aa; font-size: 12px; }
+                    ActionButton {
+                        label: root.show-intent-editor ? "Close website rules" : "Edit website rules";
+                        button-height: 30px;
+                        button-min-width: 140px;
+                        clicked => { root.show-intent-editor = !root.show-intent-editor; }
+                    }
+                    if root.show-intent-editor : VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Website rules are matched when you analyze a link. Actions are automatic, review, audio, video, playlist_picker or queue_only."; color: #aab2c8; font-size: 12px; wrap: word-wrap; }
+                        TextEdit { text <=> root.intent-rules-json; height: 160px; }
+                        ActionButton { label: "Save website rules"; primary: true; clicked => { root.intent-rules-save-requested(root.intent-rules-json); } }
+                    }
                     HorizontalLayout {
                         spacing: 8px;
                         LineEdit { text <=> root.inbox-input; placeholder-text: "https://…"; horizontal-stretch: 1; }
                         ActionButton { label: "Save link"; primary: true; clicked => { root.inbox-add-requested(root.inbox-input); } }
                     }
+                    if root.clipboard-history-enabled : VerticalLayout {
+                        spacing: 6px;
+                        Text { text: "Clipboard history · local only"; color: #c2c9dc; font-size: 15px; font-weight: 600; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            ActionButton { label: "Queue selected"; is-enabled: root.clipboard-history-selected > 0; button-height: 30px; clicked => { root.clipboard-history-queue-requested(); } }
+                            ActionButton { label: "Clear history"; button-height: 30px; clicked => { root.clipboard-history-clear-requested(); } }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        ListView {
+                            height: 130px;
+                            for item in root.clipboard-history-links : Rectangle {
+                                height: 30px;
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    CheckBox { checked: item.selected; toggled => { root.clipboard-history-select-requested(item.url, self.checked); } }
+                                    Text { text: item.url; color: #c2c9dc; overflow: elide; vertical-alignment: center; }
+                                }
+                            }
+                        }
+                    }
+                    Text { text: "Clipboard history can be enabled in Settings. It requires clipboard monitoring."; color: #8c94aa; font-size: 11px; visible: !root.clipboard-history-enabled; }
                     ListView {
                         vertical-stretch: 1;
                         for link in root.inbox-links : Rectangle {
@@ -1477,7 +1532,7 @@ export component MainWindow inherits Window {
                                 padding: 8px;
                                 spacing: 8px;
                                 Text { text: link; color: #c2c9dc; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
-                                ActionButton { label: "Review"; button-height: 32px; clicked => { root.url-input = link; root.show-inbox = false; } }
+                                ActionButton { label: "Review"; button-height: 32px; clicked => { root.inbox-review-requested(link); } }
                                 ActionButton { label: "Remove"; button-height: 32px; clicked => { root.inbox-remove-requested(link); } }
                             }
                         }
@@ -2657,8 +2712,13 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    ScrollView {
+                        height: 280px;
+                        content-width: self.width - 16px;
+                        content-height: 720px;
                     VerticalLayout {
-                        height: 342px;
+                        width: parent.width;
+                        height: 720px;
                         spacing: 4px;
                         HorizontalLayout {
                             height: 36px;
@@ -2866,6 +2926,26 @@ export component MainWindow inherits Window {
                         HorizontalLayout {
                             height: 32px;
                             spacing: 8px;
+                            CheckBox { text: "Clipboard history"; checked <=> root.clipboard-history-enabled; }
+                            ActionButton { label: "Save preference"; button-height: 28px; button-min-width: 100px; clicked => { root.clipboard-history-save-requested(root.clipboard-history-enabled); } }
+                            Text { text: "Requires clipboard monitoring · stored locally · turning off clears history"; color: #727b92; font-size: 10px; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
+                            CheckBox { text: "Quiet mode"; checked <=> root.quiet-enabled; }
+                            CheckBox { text: "Daily window"; checked <=> root.quiet-window-enabled; enabled: root.quiet-enabled; }
+                            LineEdit { text <=> root.quiet-start; width: 64px; enabled: root.quiet-enabled && root.quiet-window-enabled; }
+                            Text { text: "to"; color: #a1a8bb; vertical-alignment: center; }
+                            LineEdit { text <=> root.quiet-end; width: 64px; enabled: root.quiet-enabled && root.quiet-window-enabled; }
+                            ActionButton { label: "Save quiet mode"; button-height: 28px; button-min-width: 105px; clicked => { root.quiet-save-requested(root.quiet-enabled, root.quiet-window-enabled, root.quiet-start, root.quiet-end); } }
+                            Text { text: "1 job · 500 KB/s maximum for new jobs"; color: #727b92; font-size: 10px; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 32px;
+                            spacing: 8px;
                             Text { text: "Bandwidth profile"; color: #a1a8bb; font-size: 11px; vertical-alignment: center; }
                             ComboBox {
                                 model: ["Unlimited", "Balanced", "Slow network", "Background", "Custom"];
@@ -2957,6 +3037,7 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    }
                     Rectangle {
                         background: #10131c;
                         border-width: 1px;

@@ -24,6 +24,7 @@ mod model;
 mod network_policy;
 mod persistence;
 mod queue_window;
+mod quiet_policy;
 mod scheduled_limits;
 #[cfg(windows)]
 mod single_instance;

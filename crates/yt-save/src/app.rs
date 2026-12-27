@@ -1258,6 +1258,8 @@ pub fn run() -> Result<()> {
     let queue_window = runtime.block_on(store.load_queue_window())?;
     let bandwidth = runtime.block_on(store.load_bandwidth_settings())?;
     let battery_policy = runtime.block_on(store.load_battery_policy())?;
+    let quiet_policy = runtime.block_on(store.load_quiet_policy())?;
+    let quiet_policy_state = Arc::new(Mutex::new(quiet_policy));
     let after_queue_actions = runtime.block_on(store.load_after_queue_actions())?;
     let network_policy = runtime.block_on(store.load_network_policy())?;
     let scheduled_limits = runtime.block_on(store.load_scheduled_limits())?;
@@ -1337,6 +1339,10 @@ pub fn run() -> Result<()> {
         download_speed_limit_label(bandwidth.custom_bytes_per_second).into(),
     );
     window.set_battery_min_percent(battery_policy.min_percent().to_string().into());
+    window.set_quiet_enabled(quiet_policy.enabled());
+    window.set_quiet_window_enabled(quiet_policy.window_enabled());
+    window.set_quiet_start(quiet_policy.start().into());
+    window.set_quiet_end(quiet_policy.end().into());
     window.set_queue_window_end(queue_window.end().into());
     window.set_after_queue_notification(after_queue_actions.show_notification);
     window.set_after_queue_open_destination(after_queue_actions.open_destination);
@@ -1409,6 +1415,13 @@ pub fn run() -> Result<()> {
     let event_playlist_selection = playlist_selection.clone();
     let event_clipboard_generation = clipboard_monitor_generation.clone();
     let event_clipboard_quiet_hours = clipboard_quiet_hours_state.clone();
+    let event_quiet_policy = quiet_policy_state.clone();
+    let clipboard_history_selection = Arc::new(Mutex::new(HashSet::<String>::new()));
+    let event_history_selection = clipboard_history_selection.clone();
+    let clipboard_history_enabled = runtime.block_on(store.load_clipboard_history_enabled())?;
+    window.set_clipboard_history_enabled(clipboard_history_enabled);
+    let intent_rules = runtime.block_on(store.load_download_intent_rules())?;
+    window.set_intent_rules_json(serde_json::to_string_pretty(&intent_rules)?.into());
     let event_popup = popup.as_weak();
     let event_popup_generation = clipboard_popup_generation.clone();
     let event_popup_work_area = clipboard_popup_work_area.clone();
@@ -1651,12 +1664,28 @@ pub fn run() -> Result<()> {
                     if event_clipboard_generation.load(Ordering::Relaxed) != generation {
                         continue;
                     }
+                    let history_store = event_store.clone();
+                    let history_url = candidate.url.clone();
+                    let history_window = weak_window.clone();
+                    let history_selection = event_history_selection.clone();
+                    tokio::spawn(async move {
+                        match history_store.record_clipboard_media_link(history_url, now()).await {
+                            Ok(true) => {
+                                if let Err(error) = refresh_clipboard_history(&history_store, history_window, history_selection).await {
+                                    error!(%error, "refresh clipboard history");
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => error!(%error, "record opted-in clipboard media link"),
+                        }
+                    });
                     let weak = weak_window.clone();
                     let popup = event_popup.clone();
                     let popup_generation = event_popup_generation.clone();
                     let popup_work_area = event_popup_work_area.clone();
                     let active_generation = event_clipboard_generation.clone();
                     let quiet_hours_state = event_clipboard_quiet_hours.clone();
+                    let quiet_policy_state = event_quiet_policy.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if active_generation.load(Ordering::Relaxed) == generation
                             && let Some(window) = weak.upgrade()
@@ -1676,9 +1705,13 @@ pub fn run() -> Result<()> {
                                 .lock()
                                 .map(|window| window.enabled() && window.allows_now())
                                 .unwrap_or(true);
+                            let quiet_mode = quiet_policy_state.lock()
+                                .map(|policy| !policy.allows_nonessential_notifications())
+                                .unwrap_or(true);
                             if candidate.notifications_allowed
                                 && !main_window_is_focused
                                 && !quiet_hours
+                                && !quiet_mode
                                 && let Some(area) = candidate.work_area
                                 && let Ok(mut saved_area) = popup_work_area.lock()
                             {
@@ -2221,6 +2254,7 @@ pub fn run() -> Result<()> {
 
     let analyze_events = events_tx.clone();
     let analyze_engine = engine.clone();
+    let analyze_store = store.clone();
     let analyze_handle = handle.clone();
     let analysis_generation = Arc::new(AtomicU64::new(0));
     let analyze_generation = analysis_generation.clone();
@@ -2242,7 +2276,7 @@ pub fn run() -> Result<()> {
                 return;
             }
         };
-        let selection_mode = analyze_window
+        let mut selection_mode = analyze_window
             .upgrade()
             .map(|window| {
                 if window.get_subtitle_only() {
@@ -2262,8 +2296,47 @@ pub fn run() -> Result<()> {
             .unwrap_or_default();
         let _ = analyze_events.send(UiEvent::Status("Reading media details…".to_owned()));
         let engine = analyze_engine.clone();
+        let store = analyze_store.clone();
+        let weak = analyze_window.clone();
         let events = analyze_events.clone();
         analyze_handle.spawn(async move {
+            let rules = match store.load_download_intent_rules().await {
+                Ok(rules) => rules,
+                Err(error) => {
+                    error!(%error, "load website download intent");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not load website rules: {error}")));
+                    return;
+                }
+            };
+            let intent = crate::model::resolve_download_intent(&url, &rules, None);
+            if intent == crate::model::DownloadIntent::QueueOnly {
+                match store.add_inbox(url, now()).await {
+                    Ok(()) => {
+                        let _ = events.send(UiEvent::Status(
+                            "Website rule saved this link to the inbox.".to_owned(),
+                        ));
+                    }
+                    Err(error) => {
+                        error!(%error, "save website rule link to inbox");
+                        let _ = events.send(UiEvent::Status(format!(
+                            "Could not save link to inbox: {error}"
+                        )));
+                    }
+                }
+                return;
+            }
+            if selection_mode == DownloadMode::Video
+                && intent == crate::model::DownloadIntent::Audio
+            {
+                selection_mode = DownloadMode::AudioOnly;
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(window) = weak.upgrade() {
+                        window.set_audio_only(true);
+                        window.set_video_only(false);
+                    }
+                });
+            }
             match engine.inspect(&url).await {
                 Ok(metadata) => {
                     let _ = events.send(UiEvent::Status("Media details loaded.".to_owned()));
@@ -3895,6 +3968,8 @@ pub fn run() -> Result<()> {
 
     let enqueue_filename_template = current_filename_template.clone();
     let enqueue_presets = current_download_presets.clone();
+    let inbox_review_override = Arc::new(Mutex::new(None::<String>));
+    let enqueue_review_override = inbox_review_override.clone();
     window.on_enqueue_requested(move |submitted_url| {
         if !time_range_is_applied(&enqueue_window, &enqueue_presets) {
             let _ = queue_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
@@ -4089,7 +4164,36 @@ pub fn run() -> Result<()> {
         let analysis_generation = enqueue_analysis_generation.clone();
         let dispatch_gate = enqueue_dispatch_gate.clone();
         let shutdown = enqueue_shutdown_started.clone();
+        let review_override = enqueue_review_override.clone();
         queue_handle.spawn(async move {
+            let reviewed = review_override.lock().ok().is_some_and(|mut current| {
+                if current.as_deref() == Some(inspection_url.as_str()) {
+                    current.take();
+                    true
+                } else {
+                    false
+                }
+            });
+            if !reviewed {
+                let rules = match store.load_download_intent_rules().await {
+                    Ok(rules) => rules,
+                    Err(error) => {
+                        error!(%error, "load website rules before queueing");
+                        let _ = events.send(UiEvent::Status(format!("Could not load website rules: {error}")));
+                        return;
+                    }
+                };
+                if crate::model::resolve_download_intent(&inspection_url, &rules, None) == crate::model::DownloadIntent::QueueOnly {
+                    match store.add_inbox(inspection_url, now()).await {
+                        Ok(()) => { let _ = events.send(UiEvent::Status("Website rule saved this link to the inbox.".into())); }
+                        Err(error) => {
+                            error!(%error, "save website rule link");
+                            let _ = events.send(UiEvent::Status(format!("Could not save link to inbox: {error}")));
+                        }
+                    }
+                    return;
+                }
+            }
             match inspector.inspect(&inspection_url).await {
                 Ok(metadata) if metadata.is_playlist => {
                     let playlist_message = if record.range_start_seconds.is_some() || record.range_end_seconds.is_some() {
@@ -5271,6 +5375,159 @@ pub fn run() -> Result<()> {
     });
 
     let inbox_store = store.clone();
+    window.on_inbox_review_requested({
+        let weak = window.as_weak();
+        move |url| {
+            if let Ok(mut current) = inbox_review_override.lock() {
+                *current = validate_url(&url).ok();
+            }
+            if let Some(window) = weak.upgrade() {
+                window.set_url_input(url);
+                window.set_show_inbox(false);
+                window.set_show_library(false);
+                window.set_show_subscriptions(false);
+            }
+        }
+    });
+    let history_store = store.clone();
+    let history_window = window.as_weak();
+    let history_events = events_tx.clone();
+    let history_handle = handle.clone();
+    let history_selection = clipboard_history_selection.clone();
+    window.on_clipboard_history_save_requested(move |enabled| {
+        let store = history_store.clone();
+        let window = history_window.clone();
+        let selection = history_selection.clone();
+        let events = history_events.clone();
+        history_handle.spawn(async move {
+            match store.set_clipboard_history_enabled(enabled, now()).await {
+                Ok(()) => {
+                    if !enabled && let Ok(mut selected) = selection.lock() {
+                        selected.clear();
+                    }
+                    if let Err(error) = refresh_clipboard_history(&store, window, selection).await {
+                        error!(%error, "refresh clipboard history");
+                    }
+                    let _ =
+                        events.send(UiEvent::Status("Clipboard history preference saved.".into()));
+                }
+                Err(error) => {
+                    error!(%error, "save clipboard history preference");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save clipboard history preference: {error}"
+                    )));
+                }
+            }
+        });
+    });
+    let selected_history = clipboard_history_selection.clone();
+    let selection_store = store.clone();
+    let selection_window = window.as_weak();
+    let selection_handle = handle.clone();
+    let selection_events = events_tx.clone();
+    window.on_clipboard_history_select_requested(move |url, selected| {
+        if let Ok(mut selection) = selected_history.lock() {
+            if selected {
+                selection.insert(url.to_string());
+            } else {
+                selection.remove(url.as_str());
+            }
+        }
+        let store = selection_store.clone();
+        let window = selection_window.clone();
+        let selection = selected_history.clone();
+        let events = selection_events.clone();
+        selection_handle.spawn(async move {
+            if let Err(error) = refresh_clipboard_history(&store, window, selection).await {
+                error!(%error, "refresh clipboard selection");
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not refresh clipboard history: {error}")));
+            }
+        });
+    });
+    let clear_store = store.clone();
+    let clear_window = window.as_weak();
+    let clear_selection = clipboard_history_selection.clone();
+    let clear_events = events_tx.clone();
+    let clear_handle = handle.clone();
+    window.on_clipboard_history_clear_requested(move || {
+        let store = clear_store.clone();
+        let window = clear_window.clone();
+        let selection = clear_selection.clone();
+        let events = clear_events.clone();
+        clear_handle.spawn(async move {
+            match store.clear_clipboard_history().await {
+                Ok(()) => {
+                    if let Ok(mut selected) = selection.lock() {
+                        selected.clear();
+                    }
+                    if let Err(error) = refresh_clipboard_history(&store, window, selection).await {
+                        error!(%error, "refresh clipboard history");
+                    }
+                    let _ = events.send(UiEvent::Status("Clipboard history cleared.".into()));
+                }
+                Err(error) => {
+                    error!(%error, "clear clipboard history");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not clear clipboard history: {error}"
+                    )));
+                }
+            }
+        });
+    });
+    let queue_history = clipboard_history_selection.clone();
+    let queue_history_window = window.as_weak();
+    window.on_clipboard_history_queue_requested(move || {
+        let Ok(selection) = queue_history.lock() else {
+            return;
+        };
+        let mut urls = selection.iter().cloned().collect::<Vec<_>>();
+        urls.sort();
+        if !urls.is_empty()
+            && let Some(window) = queue_history_window.upgrade()
+        {
+            window.invoke_enqueue_batch_requested(urls.join("\n").into());
+        }
+    });
+    let intent_store = store.clone();
+    let intent_events = events_tx.clone();
+    let intent_handle = handle.clone();
+    window.on_intent_rules_save_requested(move |json| {
+        let parsed = serde_json::from_str::<Vec<crate::model::DownloadIntentRule>>(&json);
+        let Ok(rules) = parsed else {
+            let _ = intent_events
+                .send(UiEvent::Status("Website rules must be a JSON array of valid rules.".into()));
+            return;
+        };
+        let store = intent_store.clone();
+        let events = intent_events.clone();
+        intent_handle.spawn(async move {
+            match store.set_download_intent_rules(rules, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Website rules saved.".into()));
+                }
+                Err(error) => {
+                    error!(%error, "save website rules");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save website rules: {error}")));
+                }
+            }
+        });
+    });
+    let initial_history_store = store.clone();
+    let initial_history_window = window.as_weak();
+    let initial_history_selection = clipboard_history_selection.clone();
+    handle.spawn(async move {
+        if let Err(error) = refresh_clipboard_history(
+            &initial_history_store,
+            initial_history_window,
+            initial_history_selection,
+        )
+        .await
+        {
+            error!(%error, "load clipboard history");
+        }
+    });
     let inbox_window = window.as_weak();
     let inbox_events = events_tx.clone();
     let inbox_handle = handle.clone();
@@ -5368,6 +5625,47 @@ pub fn run() -> Result<()> {
     });
 
     let bandwidth_store = store.clone();
+    let quiet_store = store.clone();
+    let quiet_state = quiet_policy_state.clone();
+    let quiet_events = events_tx.clone();
+    let quiet_wake = queue_wake.clone();
+    let quiet_handle = handle.clone();
+    window.on_quiet_save_requested(move |enabled, window_enabled, start, end| {
+        let policy = match crate::quiet_policy::QuietPolicy::from_inputs(
+            enabled,
+            window_enabled,
+            &start,
+            &end,
+        ) {
+            Ok(policy) => policy,
+            Err(message) => {
+                let _ = quiet_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        let store = quiet_store.clone();
+        let state = quiet_state.clone();
+        let events = quiet_events.clone();
+        let wake = quiet_wake.clone();
+        quiet_handle.spawn(async move {
+            match store.set_quiet_policy(policy, now()).await {
+                Ok(()) => {
+                    if let Ok(mut current) = state.lock() {
+                        *current = policy;
+                    }
+                    wake.notify_one();
+                    let _ = events.send(UiEvent::Status(
+                        "Quiet mode saved. Limits apply to newly started jobs.".to_owned(),
+                    ));
+                }
+                Err(error) => {
+                    error!(%error, "save quiet mode");
+                    let _ =
+                        events.send(UiEvent::Status(format!("Could not save quiet mode: {error}")));
+                }
+            }
+        });
+    });
     let bandwidth_window = window.as_weak();
     let bandwidth_events = events_tx.clone();
     let bandwidth_wake = queue_wake.clone();
@@ -8140,6 +8438,15 @@ async fn run_queue_dispatcher(
                     break;
                 }
             }
+            match store.load_quiet_policy().await {
+                Ok(policy) if policy.active_now() => limit = policy.effective_concurrency(limit),
+                Ok(_) => {}
+                Err(error) => {
+                    error!(%error, "read quiet policy; delaying dispatch");
+                    retry_after_error = true;
+                    break;
+                }
+            }
             if !can_dispatch_more(workers.len(), limit) {
                 break;
             }
@@ -8278,7 +8585,16 @@ async fn run_queue_dispatcher(
                         let unsuccessful = std::mem::take(&mut batch_unsuccessful);
                         if !unsuccessful && let Some(destination) = destination {
                             match store.load_after_queue_actions().await {
-                                Ok(actions) if !shutdown_started.load(Ordering::Acquire) => {
+                                Ok(mut actions) if !shutdown_started.load(Ordering::Acquire) => {
+                                    let quiet = store
+                                        .load_quiet_policy()
+                                        .await
+                                        .map(|policy| !policy.allows_nonessential_notifications())
+                                        .unwrap_or(false);
+                                    if quiet {
+                                        actions.show_notification = false;
+                                        actions.sound = after_queue::CompletionSound::None;
+                                    }
                                     if actions.show_notification {
                                         let _ = events.send(UiEvent::Status(
                                             "Download queue completed successfully.".to_owned(),
@@ -8358,6 +8674,7 @@ async fn run_queue_dispatcher(
             || battery_blocked
             || !policy_paused.is_empty()
             || scheduled_window_enabled
+            || store.load_quiet_policy().await.map(|policy| policy.enabled()).unwrap_or(false)
             || (network_policy.as_ref().is_some_and(|policy| policy.enabled())
                 && !workers.is_empty())
             || (battery_policy.is_some_and(|policy| policy.enabled()) && !workers.is_empty())
@@ -8685,6 +9002,17 @@ async fn run_download_job(
         Err(error) => {
             error!(%error, job_id = %active.id, "read scheduled speed limit");
             active.download_speed_limit_bytes_per_second
+        }
+    };
+    let speed_limit = match store.load_quiet_policy().await {
+        Ok(policy) if policy.active_now() => policy.effective_speed(speed_limit),
+        Ok(_) => speed_limit,
+        Err(error) => {
+            error!(%error, job_id = %active.id, "read quiet policy");
+            match speed_limit {
+                0 => 500_000,
+                cap => cap.min(500_000),
+            }
         }
     };
     let download_result = match prepare_recurring_run_output_directory(&active).await {
@@ -9059,6 +9387,31 @@ async fn refresh_inbox(store: &Store, window: slint::Weak<MainWindow>) -> Result
     Ok(())
 }
 
+async fn refresh_clipboard_history(
+    store: &Store,
+    window: slint::Weak<MainWindow>,
+    selected: Arc<Mutex<HashSet<String>>>,
+) -> Result<()> {
+    let entries = store.list_clipboard_history().await?;
+    let selection =
+        selected.lock().map_err(|_| anyhow::anyhow!("Clipboard selection unavailable"))?.clone();
+    let rows = entries
+        .into_iter()
+        .map(|entry| crate::ClipboardHistoryRow {
+            selected: selection.contains(&entry.url),
+            url: entry.url.into(),
+        })
+        .collect::<Vec<_>>();
+    let count = rows.iter().filter(|row| row.selected).count() as i32;
+    let _ = slint::invoke_from_event_loop(move || {
+        if let Some(window) = window.upgrade() {
+            window.set_clipboard_history_links(ModelRc::new(VecModel::from(rows)));
+            window.set_clipboard_history_selected(count);
+        }
+    });
+    Ok(())
+}
+
 const MAX_BATCH_URLS: usize = 100;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -9283,6 +9636,51 @@ fn playlist_group_action_label<'a>(
     }
 }
 
+/// Estimate transfer time from currently observed aggregate throughput.
+/// Unknown sizes, paused work and processing make a whole-queue estimate unreliable.
+fn queue_transfer_estimate(records: &[DownloadRecord]) -> Option<String> {
+    let relevant = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.status.as_str(),
+                "Queued" | "Analyzing" | "Downloading" | "Post-processing"
+            )
+        })
+        .collect::<Vec<_>>();
+    if relevant.is_empty()
+        || relevant.iter().any(|record| record.status != "Queued" && record.status != "Downloading")
+    {
+        return None;
+    }
+    let mut remaining = 0u64;
+    let mut speed = 0.0f64;
+    for record in relevant {
+        remaining = remaining.saturating_add(
+            record.total_bytes?.saturating_sub(record.downloaded_bytes.unwrap_or_default()),
+        );
+        if record.status == "Downloading" {
+            speed += record
+                .speed_bytes_per_second
+                .filter(|value| value.is_finite() && *value > 0.0)
+                .unwrap_or_default();
+        }
+    }
+    if remaining == 0 || !speed.is_finite() || speed <= 0.0 {
+        return None;
+    }
+    let seconds = (remaining as f64 / speed).ceil();
+    if !seconds.is_finite() || seconds > 7.0 * 24.0 * 3600.0 {
+        return None;
+    }
+    let minutes = (seconds as u64).div_ceil(60).max(1);
+    Some(if minutes < 60 {
+        format!("~{minutes} min transfer")
+    } else {
+        format!("~{}h {}m transfer", minutes / 60, minutes % 60)
+    })
+}
+
 fn queue_summary_text(records: &[DownloadRecord]) -> String {
     let pending = records
         .iter()
@@ -9294,7 +9692,10 @@ fn queue_summary_text(records: &[DownloadRecord]) -> String {
         })
         .collect::<Vec<_>>();
     if pending.is_empty() {
-        return "No pending work".to_owned();
+        return queue_transfer_estimate(records).map_or_else(
+            || "No pending work".to_owned(),
+            |estimate| format!("Active download · {estimate} at current speed"),
+        );
     }
 
     let mut known_sizes = 0usize;
@@ -9326,7 +9727,7 @@ fn queue_summary_text(records: &[DownloadRecord]) -> String {
             );
         }
     }
-    if known_sizes == pending.len() {
+    let summary = if known_sizes == pending.len() {
         format!("{queue_label} · {} remaining", format_bytes(Some(remaining_bytes)))
     } else if known_sizes == 0 {
         format!("{queue_label} · size unknown")
@@ -9337,6 +9738,15 @@ fn queue_summary_text(records: &[DownloadRecord]) -> String {
             format_bytes(Some(remaining_bytes)),
             if unknown_sizes == 1 { "" } else { "s" },
         )
+    };
+    if let Some(estimate) = queue_transfer_estimate(records)
+        && paused_count == 0
+        && retry_count == 0
+        && scheduled_count == 0
+    {
+        format!("{summary} · {estimate} at current speed")
+    } else {
+        summary
     }
 }
 

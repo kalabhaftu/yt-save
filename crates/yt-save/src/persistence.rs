@@ -19,7 +19,9 @@ use crate::{
     },
 };
 
+mod after_queue;
 mod backup;
+mod clipboard_quiet_hours;
 mod disk_policy;
 mod downloads;
 mod media_archive;
@@ -28,6 +30,7 @@ mod portable_config;
 mod queue_window;
 mod scheduled_limits;
 mod settings;
+mod subscription_dashboard;
 mod subscriptions;
 mod subtitle_preferences;
 

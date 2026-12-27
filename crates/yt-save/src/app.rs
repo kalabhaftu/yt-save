@@ -21,15 +21,18 @@ use uuid::Uuid;
 
 const AUTOMATIC_FORMAT_CHOICE: &str = "Automatic (quality preset)";
 
+pub(crate) mod after_queue;
 mod backup;
 mod clipboard_popup;
 #[cfg(windows)]
 mod cookie_login;
 mod library;
+mod local_convert;
 mod local_trim;
 mod media_tools;
 mod metadata_copy;
 mod organization;
+mod temp_inspector;
 mod transcript;
 mod tray;
 #[cfg(test)]
@@ -796,6 +799,36 @@ async fn refresh_playlist_subscription_view(
         .as_ref()
         .map_or_else(String::new, |subscription| subscription.title.clone());
     let details = subscription_last_checked(review_snapshot.subscription.as_ref());
+    let dashboard = if selected_id.is_empty() {
+        None
+    } else {
+        match store.subscription_dashboard(selected_id.clone()).await {
+            Ok(stats) => Some(stats),
+            Err(error) => {
+                tracing::warn!(%error, "Could not load subscription dashboard");
+                None
+            }
+        }
+    };
+    let dashboard_summary = dashboard.as_ref().map_or_else(String::new, |stats| {
+        let last_success =
+            stats.last_success_at.map_or_else(|| "None yet".to_owned(), local_timestamp_label);
+        format!(
+            "Last download: {last_success} · New: {} · Failed: {} · Local media: {}{}",
+            stats.new_entries,
+            stats.failed_entries,
+            stats.local_media,
+            if stats.local_media_unchecked > 0 {
+                format!(" ({} unchecked)", stats.local_media_unchecked)
+            } else {
+                String::new()
+            }
+        )
+    });
+    let dashboard_destination = dashboard.and_then(|stats| stats.last_destination).map_or_else(
+        || "Destination: set when the first download is queued".to_owned(),
+        |path| format!("Last destination: {path}"),
+    );
     let selected_count =
         i32::try_from(review_snapshot.selected_media_keys.len()).unwrap_or(i32::MAX);
     slint::invoke_from_event_loop(move || {
@@ -841,6 +874,8 @@ async fn refresh_playlist_subscription_view(
             );
             window.set_selected_subscription_title(title.into());
             window.set_selected_subscription_details(details.into());
+            window.set_subscription_dashboard_summary(dashboard_summary.into());
+            window.set_subscription_dashboard_destination(dashboard_destination.into());
             window.set_subscription_selection_summary(summary.into());
             window.set_playlist_subscription_selected_count(selected_count);
         }
@@ -1220,6 +1255,7 @@ pub fn run() -> Result<()> {
     let applying_named_download_preset = Arc::new(AtomicBool::new(false));
     let max_concurrent_downloads = runtime.block_on(store.load_max_concurrent_downloads())?;
     let queue_window = runtime.block_on(store.load_queue_window())?;
+    let after_queue_actions = runtime.block_on(store.load_after_queue_actions())?;
     let network_policy = runtime.block_on(store.load_network_policy())?;
     let scheduled_limits = runtime.block_on(store.load_scheduled_limits())?;
     let disk_policy = runtime.block_on(store.load_disk_policy())?;
@@ -1230,6 +1266,8 @@ pub fn run() -> Result<()> {
     let auto_retry_attempts = runtime.block_on(store.load_auto_retry_attempts())?;
     let clipboard_monitoring_enabled =
         runtime.block_on(store.load_clipboard_monitoring_enabled())?;
+    let clipboard_quiet_hours = runtime.block_on(store.load_clipboard_quiet_hours())?;
+    let clipboard_quiet_hours_state = Arc::new(Mutex::new(clipboard_quiet_hours));
     let app_update_channel = runtime.block_on(store.load_app_update_channel())?;
     let app_update_channel_state = Arc::new(Mutex::new(app_update_channel));
     let tray_preferences = runtime.block_on(store.load_tray_preferences())?;
@@ -1289,6 +1327,9 @@ pub fn run() -> Result<()> {
     window.set_network_preferred_profiles(network_policy.preferred_profiles().into());
     window.set_queue_window_start(queue_window.start().into());
     window.set_queue_window_end(queue_window.end().into());
+    window.set_after_queue_notification(after_queue_actions.show_notification);
+    window.set_after_queue_open_destination(after_queue_actions.open_destination);
+    window.set_after_queue_sound(after_queue_actions.sound.label().into());
     window.set_scheduled_limits_enabled(scheduled_limits.enabled());
     window.set_scheduled_limits_start(scheduled_limits.start().into());
     window.set_scheduled_limits_end(scheduled_limits.end().into());
@@ -1311,6 +1352,9 @@ pub fn run() -> Result<()> {
             .into(),
     );
     window.set_clipboard_monitoring_enabled(false);
+    window.set_clipboard_quiet_enabled(clipboard_quiet_hours.enabled());
+    window.set_clipboard_quiet_start(clipboard_quiet_hours.start().into());
+    window.set_clipboard_quiet_end(clipboard_quiet_hours.end().into());
     window.set_app_update_channel(app_update_channel.label().into());
     window.set_close_to_tray_enabled(tray_preferences.close_to_tray);
     window.set_minimize_to_tray_enabled(tray_preferences.minimize_to_tray);
@@ -1353,6 +1397,7 @@ pub fn run() -> Result<()> {
     let event_store = store.clone();
     let event_playlist_selection = playlist_selection.clone();
     let event_clipboard_generation = clipboard_monitor_generation.clone();
+    let event_clipboard_quiet_hours = clipboard_quiet_hours_state.clone();
     let event_popup = popup.as_weak();
     let event_popup_generation = clipboard_popup_generation.clone();
     let event_popup_work_area = clipboard_popup_work_area.clone();
@@ -1600,6 +1645,7 @@ pub fn run() -> Result<()> {
                     let popup_generation = event_popup_generation.clone();
                     let popup_work_area = event_popup_work_area.clone();
                     let active_generation = event_clipboard_generation.clone();
+                    let quiet_hours_state = event_clipboard_quiet_hours.clone();
                     let _ = slint::invoke_from_event_loop(move || {
                         if active_generation.load(Ordering::Relaxed) == generation
                             && let Some(window) = weak.upgrade()
@@ -1615,8 +1661,13 @@ pub fn run() -> Result<()> {
                             #[cfg(not(windows))]
                             let main_window_is_focused = false;
                             let popup_id = popup_generation.fetch_add(1, Ordering::Relaxed) + 1;
+                            let quiet_hours = quiet_hours_state
+                                .lock()
+                                .map(|window| window.enabled() && window.allows_now())
+                                .unwrap_or(true);
                             if candidate.notifications_allowed
                                 && !main_window_is_focused
+                                && !quiet_hours
                                 && let Some(area) = candidate.work_area
                                 && let Ok(mut saved_area) = popup_work_area.lock()
                             {
@@ -1965,6 +2016,53 @@ pub fn run() -> Result<()> {
             }
         }
     }
+
+    let quiet_store = store.clone();
+    let quiet_state = clipboard_quiet_hours_state.clone();
+    let quiet_events = events_tx.clone();
+    let quiet_handle = handle.clone();
+    let quiet_window = window.as_weak();
+    let quiet_popup = popup.as_weak();
+    let quiet_popup_generation = clipboard_popup_generation.clone();
+    window.on_clipboard_quiet_hours_requested(move |enabled, start, end| {
+        let policy = match crate::queue_window::QueueWindow::from_inputs(enabled, &start, &end) {
+            Ok(policy) => policy,
+            Err(message) => {
+                let _ = quiet_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        if let Ok(mut current) = quiet_state.lock() {
+            *current = policy;
+        } else {
+            let _ = quiet_events
+                .send(UiEvent::Status("Clipboard quiet hours are unavailable.".to_owned()));
+            return;
+        }
+        quiet_popup_generation.fetch_add(1, Ordering::Relaxed);
+        if let Some(popup) = quiet_popup.upgrade() {
+            let _ = popup.hide();
+        }
+        if let Some(window) = quiet_window.upgrade() {
+            window.set_clipboard_quiet_start(policy.start().into());
+            window.set_clipboard_quiet_end(policy.end().into());
+        }
+        let store = quiet_store.clone();
+        let events = quiet_events.clone();
+        quiet_handle.spawn(async move {
+            match store.set_clipboard_quiet_hours(policy, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Clipboard quiet hours saved.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save clipboard quiet hours");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Quiet hours are active for this session but could not be saved: {error}"
+                    )));
+                }
+            }
+        });
+    });
 
     let clipboard_request_slot = clipboard_monitor_slot.clone();
     let clipboard_request_generation = clipboard_monitor_generation.clone();
@@ -5153,6 +5251,33 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let after_queue_store = store.clone();
+    let after_queue_events = events_tx.clone();
+    let after_queue_handle = handle.clone();
+    window.on_after_queue_save_requested(move |show_notification, open_destination, sound| {
+        let Some(sound) = after_queue::CompletionSound::from_label(&sound) else {
+            let _ =
+                after_queue_events.send(UiEvent::Status("Invalid completion sound.".to_owned()));
+            return;
+        };
+        let actions = after_queue::AfterQueueActions { show_notification, open_destination, sound };
+        let store = after_queue_store.clone();
+        let events = after_queue_events.clone();
+        after_queue_handle.spawn(async move {
+            match store.set_after_queue_actions(actions, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("After-queue actions saved.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save after-queue actions");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save after-queue actions: {error}"
+                    )));
+                }
+            }
+        });
+    });
+
     let queue_window_store = store.clone();
     let queue_window_events = events_tx.clone();
     let queue_window_wake = queue_wake.clone();
@@ -6741,6 +6866,130 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let convert_cancel = Arc::new(Mutex::new(None::<watch::Sender<bool>>));
+    let cancel_convert = convert_cancel.clone();
+    window.on_library_convert_cancel_requested(move || {
+        if let Ok(current) = cancel_convert.lock()
+            && let Some(sender) = current.as_ref()
+        {
+            let _ = sender.send(true);
+        }
+    });
+    let convert_store = store.clone();
+    let convert_ffmpeg = dependencies.ffmpeg.clone();
+    let convert_window = window.as_weak();
+    let convert_handle = handle.clone();
+    let convert_shutdown = shutdown_started.clone();
+    window.on_library_convert_requested(move |id, label| {
+        let id = id.to_string();
+        let format = local_convert::Format::from_label(&label);
+        if format.is_none() || convert_shutdown.load(Ordering::Acquire) {
+            if let Some(window) = convert_window.upgrade() {
+                window.set_convert_busy(false);
+                window.set_convert_status(
+                    "Choose a supported format while the app is running.".into(),
+                );
+            }
+            return;
+        }
+        let format = format.unwrap();
+        let (sender, receiver) = watch::channel(false);
+        if let Ok(mut current) = convert_cancel.lock() {
+            *current = Some(sender.clone());
+        } else {
+            if let Some(window) = convert_window.upgrade() {
+                window.set_convert_busy(false);
+                window.set_convert_status("Could not start conversion.".into());
+            }
+            return;
+        }
+        let store = convert_store.clone();
+        let ffmpeg = convert_ffmpeg.clone();
+        let weak_window = convert_window.clone();
+        let cancel_state = convert_cancel.clone();
+        let shutdown = convert_shutdown.clone();
+        convert_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id && record.status == "Completed")
+                    .context("This completed library item no longer exists.")?;
+                anyhow::ensure!(
+                    matches!(
+                        record.download_mode,
+                        DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                    ),
+                    "Only audio and video files can be converted."
+                );
+                let input =
+                    PathBuf::from(record.output_path.context("This item has no local file.")?);
+                let dialog_input = input.clone();
+                let output = tokio::task::spawn_blocking(move || {
+                    local_convert::pick_output(&dialog_input, format)
+                })
+                .await
+                .context("Join conversion save dialog")??;
+                let Some(output) = output else { return Ok(None) };
+                anyhow::ensure!(!shutdown.load(Ordering::Acquire), "Conversion canceled.");
+                let conversion = local_convert::convert(&ffmpeg, &input, &output, format, receiver);
+                tokio::pin!(conversion);
+                loop {
+                    tokio::select! {
+                        result = &mut conversion => { result?; break; }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if shutdown.load(Ordering::Acquire) { let _ = sender.send(true); }
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(Some(output.clone()))
+            }
+            .await;
+            if let Ok(mut current) = cancel_state.lock() {
+                *current = None;
+            }
+            let status = match result {
+                Ok(Some(output)) => format!("Converted copy saved to {}.", output.display()),
+                Ok(None) => "Conversion canceled.".to_owned(),
+                Err(error) => format!("Could not convert media: {error}"),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade()
+                    && window.get_convert_id().as_str() == id
+                {
+                    window.set_convert_status(status.into());
+                    window.set_convert_busy(false);
+                }
+            });
+        });
+    });
+
+    let inspector_store = store.clone();
+    let inspector_window = window.as_weak();
+    let inspector_handle = handle.clone();
+    window.on_inspect_temporary_files_requested(move || {
+        let Some(window) = inspector_window.upgrade() else { return };
+        let folder = PathBuf::from(window.get_download_directory().as_str());
+        let store = inspector_store.clone();
+        let weak_window = inspector_window.clone();
+        inspector_handle.spawn(async move {
+            let result = async {
+                let records = store.list_downloads().await?;
+                temp_inspector::inspect_async(folder, records).await
+            }
+            .await;
+            let report =
+                result.unwrap_or_else(|error| format!("Could not inspect partial files: {error}"));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade() {
+                    window.set_inspector_report(report.into());
+                    window.set_inspector_busy(false);
+                }
+            });
+        });
+    });
+
     let trim_cancel = Arc::new(Mutex::new(None::<watch::Sender<bool>>));
     let cancel_trim = trim_cancel.clone();
     window.on_library_trim_cancel_requested(move || {
@@ -7426,6 +7675,8 @@ async fn run_queue_dispatcher(
 ) {
     let ShutdownState { started: shutdown_started, committed: shutdown_committed } = shutdown;
     let mut workers = JoinSet::new();
+    let mut batch_success_destination: Option<PathBuf> = None;
+    let mut batch_unsuccessful = false;
     let mut policy_paused = HashSet::<String>::new();
     let active_host_counts: ActiveHostCounts = Arc::new(Mutex::new(HashMap::new()));
     loop {
@@ -7727,12 +7978,13 @@ async fn run_queue_dispatcher(
             let job_engine = engine.clone();
             let job_events = events.clone();
             let job_wake = queue_wake.clone();
+            let job_destination = PathBuf::from(&active.download_directory);
             let host_registration = ActiveHostRegistration::register(
                 normalized_host_key(&active.url).unwrap_or_default(),
                 active_host_counts.clone(),
             );
             workers.spawn(async move {
-                run_download_job(
+                let completed = run_download_job(
                     active,
                     job_store,
                     job_engine,
@@ -7743,11 +7995,66 @@ async fn run_queue_dispatcher(
                 .await;
                 drop(host_registration);
                 job_wake.notify_one();
+                completed.then_some(job_destination)
             });
         }
 
         if shutdown_started.load(Ordering::Acquire) {
             continue;
+        }
+        if workers.is_empty() && (batch_success_destination.is_some() || batch_unsuccessful) {
+            match store.list_downloads().await {
+                Ok(records) => {
+                    let outstanding = records.iter().any(|record| {
+                        matches!(
+                            record.status.as_str(),
+                            "Queued"
+                                | "Waiting for retry"
+                                | "Waiting for schedule"
+                                | "Paused"
+                                | "Analyzing"
+                                | "Downloading"
+                                | "Post-processing"
+                                | "Pausing"
+                                | "Canceling"
+                        )
+                    });
+                    if !outstanding {
+                        let destination = batch_success_destination.take();
+                        let unsuccessful = std::mem::take(&mut batch_unsuccessful);
+                        if !unsuccessful && let Some(destination) = destination {
+                            match store.load_after_queue_actions().await {
+                                Ok(actions) if !shutdown_started.load(Ordering::Acquire) => {
+                                    if actions.show_notification {
+                                        let _ = events.send(UiEvent::Status(
+                                            "Download queue completed successfully.".to_owned(),
+                                        ));
+                                    }
+                                    let result = tokio::task::spawn_blocking(move || {
+                                        after_queue::execute(actions, Some(&destination))
+                                    })
+                                    .await;
+                                    match result {
+                                        Ok(errors) => {
+                                            for message in errors {
+                                                warn!(%message, "after-queue action failed");
+                                                let _ = events.send(UiEvent::Status(message));
+                                            }
+                                        }
+                                        Err(error) => error!(%error, "join after-queue actions"),
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => error!(%error, "read after-queue actions"),
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "check whether queue drained");
+                    retry_after_error = true;
+                }
+            }
         }
         let retry_deadline = match store.next_retry_at().await {
             Ok(deadline) => deadline,
@@ -7820,9 +8127,7 @@ async fn run_queue_dispatcher(
             tokio::select! {
                 _ = notified.as_mut() => {},
                 result = workers.join_next() => {
-                    if let Some(Err(error)) = result {
-                        error!(%error, "queue worker task failed");
-                    }
+                    record_queue_worker_result(result, &mut batch_success_destination, &mut batch_unsuccessful);
                 },
                 _ = tokio::time::sleep(delay) => {},
             }
@@ -7830,17 +8135,31 @@ async fn run_queue_dispatcher(
             tokio::select! {
                 _ = notified.as_mut() => {},
                 result = workers.join_next() => {
-                    if let Some(Err(error)) = result {
-                        error!(%error, "queue worker task failed");
-                    }
+                    record_queue_worker_result(result, &mut batch_success_destination, &mut batch_unsuccessful);
                 },
             }
         }
     }
 }
 
+fn record_queue_worker_result(
+    result: Option<Result<Option<PathBuf>, tokio::task::JoinError>>,
+    destination: &mut Option<PathBuf>,
+    unsuccessful: &mut bool,
+) {
+    match result {
+        Some(Ok(Some(path))) => *destination = Some(path),
+        Some(Ok(None)) => *unsuccessful = true,
+        Some(Err(error)) => {
+            error!(%error, "queue worker task failed");
+            *unsuccessful = true;
+        }
+        None => {}
+    }
+}
+
 async fn drain_workers_during_shutdown(
-    workers: &mut JoinSet<()>,
+    workers: &mut JoinSet<Option<PathBuf>>,
     queue_wake: &Notify,
     shutdown_started: &AtomicBool,
     shutdown_committed: &AtomicBool,
@@ -7883,7 +8202,7 @@ async fn run_download_job(
     events: mpsc::UnboundedSender<UiEvent>,
     mut signal_receiver: watch::Receiver<JobSignal>,
     _registration: ActiveJobRegistration,
-) {
+) -> bool {
     let _ = events.send(UiEvent::Refresh);
 
     match engine
@@ -7897,7 +8216,7 @@ async fn run_download_job(
         Ok(EngineOutcome::Completed(metadata)) => {
             if *signal_receiver.borrow() != JobSignal::Continue {
                 finish_requested_stop(active, store, events).await;
-                return;
+                return false;
             }
             if let Some(format_id) = active.selected_format_id.as_deref()
                 && !format_is_available(&metadata.formats, format_id, active.download_mode)
@@ -7913,7 +8232,7 @@ async fn run_download_job(
                     Ok(true) => {}
                     Ok(false) => {
                         let _ = events.send(UiEvent::Refresh);
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         error!(%error, job_id = %active.id, "persist stale format failure")
@@ -7921,7 +8240,7 @@ async fn run_download_job(
                 }
                 let _ = events.send(UiEvent::Refresh);
                 let _ = events.send(UiEvent::Status(message));
-                return;
+                return false;
             }
             active.media_id = (!metadata.id.trim().is_empty()).then_some(metadata.id);
             active.title = metadata.title;
@@ -7944,7 +8263,7 @@ async fn run_download_job(
                         let _ = events.send(UiEvent::Status(
                             "Skipped an item already in the media archive.".to_owned(),
                         ));
-                        return;
+                        return false;
                     }
                     Err(error) => {
                         warn!(%error, job_id = %active.id, "check playlist media archive")
@@ -7975,7 +8294,7 @@ async fn run_download_job(
                 }
                 let _ = events.send(UiEvent::Refresh);
                 let _ = events.send(UiEvent::Status(message));
-                return;
+                return false;
             }
             if media && estimate.is_none() {
                 let _ = events.send(UiEvent::Status(
@@ -8006,7 +8325,7 @@ async fn run_download_job(
                     if *signal_receiver.borrow() != JobSignal::Continue || pausing || canceling {
                         finish_requested_stop(active, store, events).await;
                     }
-                    return;
+                    return false;
                 }
                 Err(error) => {
                     error!(%error, job_id = %active.id, "persist download state");
@@ -8016,14 +8335,14 @@ async fn run_download_job(
         }
         Ok(EngineOutcome::Paused | EngineOutcome::Canceled) => {
             finish_requested_stop(active, store, events).await;
-            return;
+            return false;
         }
         Err(error) => {
             match schedule_automatic_retry(active.clone(), &error, &store).await {
                 Ok(Some(message)) => {
                     let _ = events.send(UiEvent::Refresh);
                     let _ = events.send(UiEvent::Status(message));
-                    return;
+                    return false;
                 }
                 Ok(None) => {}
                 Err(schedule_error) => {
@@ -8037,7 +8356,7 @@ async fn run_download_job(
                 Ok(true) => {}
                 Ok(false) => {
                     let _ = events.send(UiEvent::Refresh);
-                    return;
+                    return false;
                 }
                 Err(save_error) => {
                     error!(%save_error, job_id = %active.id, "persist analysis failure");
@@ -8045,7 +8364,7 @@ async fn run_download_job(
             }
             let _ = events.send(UiEvent::Refresh);
             let _ = events.send(UiEvent::Status(error.to_string()));
-            return;
+            return false;
         }
     }
 
@@ -8193,7 +8512,7 @@ async fn run_download_job(
                 Ok(Some(message)) => {
                     let _ = events.send(UiEvent::Refresh);
                     let _ = events.send(UiEvent::Status(message));
-                    return;
+                    return false;
                 }
                 Ok(None) => {}
                 Err(schedule_error) => {
@@ -8264,11 +8583,12 @@ async fn run_download_job(
         Ok(true) => {
             let _ = events.send(UiEvent::Refresh);
             let _ = events.send(UiEvent::Status(status_message));
+            return downloaded_successfully;
         }
         Ok(false) => {
             if canceled || downloaded_successfully || paused {
                 finish_requested_stop(final_record, store, events).await;
-                return;
+                return false;
             }
             let _ = events.send(UiEvent::Refresh);
             let _ = events.send(UiEvent::Status(
@@ -8287,6 +8607,7 @@ async fn run_download_job(
             let _ = events.send(UiEvent::Status(message.to_owned()));
         }
     }
+    false
 }
 
 async fn finish_failed_job(record: DownloadRecord, store: &Store) -> Result<bool> {

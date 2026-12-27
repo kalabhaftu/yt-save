@@ -29,6 +29,12 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 ## Latest implementation
 
+- Library conversion creates a new MP3, FLAC, Opus, WAV, MP4 or WebM file using bundled FFmpeg. It supports cancellation and bounded diagnostics. Encoder availability and Windows dialog behavior still need acceptance.
+- A read-only partial-file inspector reports bounded scans and possible queue associations. It never deletes files.
+- Clipboard quiet hours suppress floating popups while preserving in-app review. Optional after-queue notification, folder opening and Windows sound actions run after a successful queue drains.
+- Subscription details include last success, pending and failed counts, destination and bounded local-file checks. Network paths and excess entries are reported as unchecked.
+- The release workflow generates a CycloneDX inventory, runtime hashes, installer checksums and notices. A tagged release must verify the publishing path.
+
 - Conditional scheduling supports a minimum free-space threshold, Windows network cost and preferred profile restrictions, and daily concurrency and per-job bandwidth limits. Policy-paused jobs resume when conditions recover during the same app session. Network profile preferences remain machine-local.
 
 - Chapter splitting stores verified chapter paths in an isolated per-job, per-attempt folder. yt-dlp retains the original media.
@@ -41,6 +47,8 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 - Updated Rust dependencies address the previously reported vulnerabilities. The Windows-target cargo-deny advisory check passes with maintenance and yanked-package warnings. License and source checks pass. These warnings remain visible in CI.
 
 ## Verification and next work
+
+The current release suite passed with 263 passed, 0 failed and 1 ignored live-network test. All 14 Python tests and release Clippy passed. The preceding pushed commit 19720a3 passed GitHub CI and the security audit. Windows interactive conversion, queue actions and subscription dashboard acceptance remain pending.
 
 The release suite passed with 255 passed, 0 failed and 1 ignored live-network test. Release Clippy passed. The build used release-profile overrides LTO=false and codegen-units=16 after the default thin-LTO build ran out of memory. Formatting, Windows-target cargo-deny advisories, and license/source checks passed. The advisory check reported maintenance and yanked-package warnings. GitHub CI and security audit passed for 4bc8ef1. Windows UI, live chapter and subtitle downloads, keyboard navigation, clipboard, installer upgrade and signing acceptance remain open.
 

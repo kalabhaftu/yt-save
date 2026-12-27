@@ -83,7 +83,16 @@ jobs:
         shell: pwsh
         run: ./scripts/test_windows_installers.ps1
 
-      - name: Publish installers and checksums
+      - name: Generate release inventory and checksums
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          $branding = Get-Content -Raw branding.json | ConvertFrom-Json
+          & python scripts/release_metadata.py --stage ./target/package --output "./dist/$($branding.version)" --tag $env:RELEASE_TAG
+          if ($LASTEXITCODE -ne 0) { throw "Release inventory generation failed." }
+
+      - name: Publish installers and release metadata
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -94,7 +103,10 @@ jobs:
           $assets = @(
             (Join-Path $releaseDirectory "$($branding.package_name)-$($branding.version)-x64.msi"),
             (Join-Path $releaseDirectory "$($branding.package_name)-$($branding.version)-x64-setup.exe"),
-            (Join-Path $releaseDirectory "SHA256SUMS.txt")
+            (Join-Path $releaseDirectory "SHA256SUMS.txt"),
+            (Join-Path $releaseDirectory "SBOM.cdx.json"),
+            (Join-Path $releaseDirectory "release-metadata.json"),
+            (Join-Path $releaseDirectory "THIRD_PARTY_NOTICES.md")
           )
           foreach ($asset in $assets) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Expected release asset is missing: $asset" }

@@ -185,10 +185,15 @@ export component MainWindow inherits Window {
     in-out property <string> auto-retry-attempts: "3";
     in-out property <string> history-search: "";
     in-out property <bool> show-library: false;
+    in-out property <bool> inspector-visible: false;
+    in-out property <bool> inspector-busy: false;
+    in-out property <string> inspector-report: "";
     in-out property <bool> show-subscriptions: false;
     in-out property <string> selected-subscription-id: "";
     in-out property <string> selected-subscription-title: "";
     in-out property <string> selected-subscription-details: "Choose a saved playlist to review its archive.";
+    in-out property <string> subscription-dashboard-summary: "";
+    in-out property <string> subscription-dashboard-destination: "";
     in-out property <string> subscription-selection-summary: "";
     in-out property <bool> subscription-checking: false;
     in-out property <string> subscription-check-frequency: "Manual";
@@ -219,9 +224,20 @@ export component MainWindow inherits Window {
     in-out property <string> trim-end: "";
     in-out property <string> trim-status: "";
     in-out property <bool> trim-busy: false;
+    in-out property <string> convert-id: "";
+    in-out property <string> convert-title: "";
+    in-out property <string> convert-format: "MP3";
+    in-out property <string> convert-status: "";
+    in-out property <bool> convert-busy: false;
     in-out property <string> library-filter: "All files";
     in-out property <string> library-sort: "Newest first";
     in-out property <bool> clipboard-monitoring-enabled: false;
+    in-out property <bool> clipboard-quiet-enabled: false;
+    in-out property <bool> after-queue-notification: false;
+    in-out property <bool> after-queue-open-destination: false;
+    in-out property <string> after-queue-sound: "Off";
+    in-out property <string> clipboard-quiet-start: "22:00";
+    in-out property <string> clipboard-quiet-end: "07:00";
     in-out property <string> clipboard-candidate: "";
     in-out property <bool> close-to-tray-enabled: false;
     in-out property <bool> minimize-to-tray-enabled: false;
@@ -288,6 +304,8 @@ export component MainWindow inherits Window {
     callback playlist-subscription-queue-selected-requested();
     callback playlist-subscription-dismiss-selected-requested();
     callback clipboard-monitoring-requested(bool);
+    callback clipboard-quiet-hours-requested(bool, string, string);
+    callback after-queue-save-requested(bool, bool, string);
     callback yt-dlp-update-requested();
     callback app-update-channel-requested(string);
     callback app-update-check-requested();
@@ -298,6 +316,7 @@ export component MainWindow inherits Window {
     callback close-to-tray-requested(bool);
     callback minimize-to-tray-requested(bool);
     callback open-download-folder();
+    callback inspect-temporary-files-requested();
     callback open-application-logs();
     callback media-organization-changed(bool);
     callback group-downloads-by-site-changed(bool);
@@ -335,6 +354,8 @@ export component MainWindow inherits Window {
     callback library-verify-requested(string);
     callback library-trim-requested(string, string, string);
     callback library-trim-cancel-requested();
+    callback library-convert-requested(string, string);
+    callback library-convert-cancel-requested();
     callback cancel-download-requested(string);
     callback pause-download-requested(string);
     callback resume-download-requested(string);
@@ -679,7 +700,7 @@ export component MainWindow inherits Window {
                                 background: #171b28;
                                 border-width: 1px;
                                 border-color: #282d40;
-                                height: 124px;
+                                height: 200px;
 
                                 VerticalLayout {
                                     padding: 12px;
@@ -698,6 +719,20 @@ export component MainWindow inherits Window {
                                         button-height: 28px;
                                         button-min-width: 112px;
                                         clicked => { root.clipboard-monitoring-requested(!root.clipboard-monitoring-enabled); }
+                                    }
+                                    CheckBox { text: "Quiet hours"; checked <=> root.clipboard-quiet-enabled; }
+                                    HorizontalLayout {
+                                        height: 28px;
+                                        spacing: 5px;
+                                        LineEdit { text <=> root.clipboard-quiet-start; width: 60px; enabled: root.clipboard-quiet-enabled; }
+                                        Text { text: "to"; color: #aab2c8; vertical-alignment: center; }
+                                        LineEdit { text <=> root.clipboard-quiet-end; width: 60px; enabled: root.clipboard-quiet-enabled; }
+                                        ActionButton {
+                                            label: "Save";
+                                            button-height: 26px;
+                                            button-min-width: 48px;
+                                            clicked => { root.clipboard-quiet-hours-requested(root.clipboard-quiet-enabled, root.clipboard-quiet-start, root.clipboard-quiet-end); }
+                                        }
                                     }
                                 }
                             }
@@ -766,6 +801,31 @@ export component MainWindow inherits Window {
                         }
                         ActionButton { label: "Refresh files"; clicked => { root.library-refresh-requested(); } }
                         ActionButton { label: "Open download folder"; clicked => { root.open-download-folder(); } }
+                        ActionButton {
+                            label: "Inspect partials";
+                            is-enabled: !root.inspector-busy;
+                            clicked => {
+                                root.inspector-visible = true;
+                                root.inspector-busy = true;
+                                root.inspector-report = "Scanning the download folder…";
+                                root.inspect-temporary-files-requested();
+                            }
+                        }
+                    }
+
+                    if root.inspector-visible : Rectangle {
+                        height: 170px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                Text { text: "Partial file inspector · read only"; color: #e4e6ef; font-size: 13px; horizontal-stretch: 1; }
+                                ActionButton { label: "Close"; is-enabled: !root.inspector-busy; clicked => { root.inspector-visible = false; } }
+                            }
+                            TextEdit { text: root.inspector-report; read-only: true; vertical-stretch: 1; }
+                        }
                     }
 
                     HorizontalLayout {
@@ -813,6 +873,43 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    if root.convert-id != "" : Rectangle {
+                        height: 136px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Convert local file · " + root.convert-title; color: #e4e6ef; font-size: 13px; font-weight: 600; overflow: elide; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                ComboBox {
+                                    model: ["MP3", "FLAC", "Opus", "WAV", "MP4", "WebM"];
+                                    current-value <=> root.convert-format;
+                                    enabled: !root.convert-busy;
+                                    width: 110px;
+                                }
+                                ActionButton {
+                                    label: "Save converted copy";
+                                    is-enabled: !root.convert-busy;
+                                    clicked => {
+                                        root.convert-busy = true;
+                                        root.convert-status = "Choose a new output file…";
+                                        root.library-convert-requested(root.convert-id, root.convert-format);
+                                    }
+                                }
+                                ActionButton {
+                                    label: root.convert-busy ? "Cancel" : "Close";
+                                    clicked => {
+                                        if root.convert-busy { root.library-convert-cancel-requested(); }
+                                        else { root.convert-id = ""; }
+                                    }
+                                }
+                            }
+                            Text { text: root.convert-status == "" ? "Conversion creates a new file. Lossy sources cannot regain lost quality." : root.convert-status; color: #9aa2b8; font-size: 11px; overflow: elide; }
+                        }
+                    }
                     if root.trim-id != "" : Rectangle {
                         height: 136px;
                         background: #151925;
@@ -992,6 +1089,17 @@ export component MainWindow inherits Window {
                                         button-height: 30px;
                                         button-min-width: 60px;
                                         clicked => { root.reveal-output-requested(entry.file-path); }
+                                    }
+                                    if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
+                                        label: "Convert";
+                                        button-height: 30px;
+                                        button-min-width: 68px;
+                                        is-enabled: !root.convert-busy;
+                                        clicked => {
+                                            root.convert-id = entry.id;
+                                            root.convert-title = entry.title;
+                                            root.convert-status = "";
+                                        }
                                     }
                                     if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
                                         label: "Trim";
@@ -1242,6 +1350,11 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 padding: 12px;
                                 spacing: 10px;
+                                if root.selected-subscription-id != "" : VerticalLayout {
+                                    spacing: 3px;
+                                    Text { text: root.subscription-dashboard-summary; color: #b8c5dd; font-size: 11px; overflow: elide; }
+                                    Text { text: root.subscription-dashboard-destination; color: #8c95ad; font-size: 10px; overflow: elide; }
+                                }
                                 HorizontalLayout {
                                     spacing: 8px;
                                     VerticalLayout {
@@ -2492,7 +2605,7 @@ export component MainWindow inherits Window {
                     }
 
                     VerticalLayout {
-                        height: 300px;
+                        height: 342px;
                         spacing: 4px;
                         HorizontalLayout {
                             height: 36px;
@@ -2675,6 +2788,26 @@ export component MainWindow inherits Window {
                                 clicked => { root.disk-policy-save-requested(root.disk-min-free-gib); }
                             }
                             Text { text: "0 disables the limit"; color: #727b92; font-size: 10px; vertical-alignment: center; }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 8px;
+                            Text { text: "After queue"; color: #a1a8bb; font-size: 11px; vertical-alignment: center; }
+                            CheckBox { text: "Notify in app"; checked <=> root.after-queue-notification; }
+                            CheckBox { text: "Open destination"; checked <=> root.after-queue-open-destination; }
+                            ComboBox {
+                                model: ["Off", "Windows default", "Windows information", "Windows warning"];
+                                current-value <=> root.after-queue-sound;
+                                width: 145px;
+                                height: 30px;
+                            }
+                            ActionButton {
+                                label: "Save actions";
+                                button-height: 28px;
+                                button-min-width: 90px;
+                                clicked => { root.after-queue-save-requested(root.after-queue-notification, root.after-queue-open-destination, root.after-queue-sound); }
+                            }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         HorizontalLayout {

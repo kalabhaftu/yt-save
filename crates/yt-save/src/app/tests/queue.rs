@@ -272,7 +272,7 @@ async fn shutdown_worker_drain_resumes_when_shutdown_is_rolled_back() {
     let shutdown_started = Arc::new(AtomicBool::new(true));
     let queue_wake = Arc::new(Notify::new());
     let mut workers = JoinSet::new();
-    workers.spawn(async { std::future::pending::<()>().await });
+    workers.spawn(async { std::future::pending::<Option<PathBuf>>().await });
 
     let rollback_shutdown = shutdown_started.clone();
     let rollback_wake = queue_wake.clone();
@@ -307,7 +307,10 @@ async fn shutdown_worker_drain_waits_for_rollback_after_last_worker_finishes() {
     let shutdown_started = Arc::new(AtomicBool::new(true));
     let queue_wake = Arc::new(Notify::new());
     let mut workers = JoinSet::new();
-    workers.spawn(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    workers.spawn(async {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        None
+    });
 
     let rollback_shutdown = shutdown_started.clone();
     let rollback_wake = queue_wake.clone();

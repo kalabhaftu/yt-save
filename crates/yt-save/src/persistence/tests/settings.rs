@@ -336,6 +336,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let audio_presets = DownloadPresets {
         split_chapters: true,
         embed_metadata: true,
+        embed_thumbnail: false,
         embed_subtitles: true,
         range_start_seconds: Some(1.5),
         range_end_seconds: Some(10.0),
@@ -359,6 +360,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..audio_presets };
     assert_eq!(store.load_download_presets().await.unwrap(), audio_presets_with_speed);
     let presets = DownloadPresets {
+        embed_thumbnail: false,
         split_chapters: false,
         embed_metadata: false,
         embed_subtitles: false,
@@ -450,6 +452,7 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
     let older_enqueue_presets = DownloadPresets {
         split_chapters: false,
         embed_metadata: false,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,
@@ -600,6 +603,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let job_presets = DownloadPresets {
         split_chapters: false,
         embed_metadata: true,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,
@@ -626,6 +630,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let resume_presets = DownloadPresets {
         split_chapters: false,
         embed_metadata: false,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,
@@ -657,6 +662,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let current_form = DownloadPresets {
         split_chapters: false,
         embed_metadata: true,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,

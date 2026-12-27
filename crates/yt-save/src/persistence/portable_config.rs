@@ -157,6 +157,7 @@ impl Store {
                     ("new_download_range_start", downloads.range_start_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_range_end", downloads.range_end_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_embed_metadata", downloads.embed_metadata.to_string()),
+                    ("new_download_embed_thumbnail", downloads.embed_thumbnail.to_string()),
                     ("new_download_embed_subtitles", downloads.embed_subtitles.to_string()),
                     ("new_download_split_chapters", downloads.split_chapters.to_string()),
                     ("organize_media_folders", config.organize_media_folders.to_string()),

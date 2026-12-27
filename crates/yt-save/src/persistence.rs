@@ -27,6 +27,7 @@ mod clipboard_history;
 mod clipboard_quiet_hours;
 mod disk_policy;
 mod download_intent;
+mod download_sessions;
 mod downloads;
 mod inbox;
 mod media_archive;
@@ -39,6 +40,8 @@ mod settings;
 mod subscription_dashboard;
 mod subscriptions;
 mod subtitle_preferences;
+
+pub use download_sessions::DownloadSessionSettings;
 
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 1;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
@@ -232,6 +235,7 @@ impl Store {
                     notes TEXT NOT NULL DEFAULT '',
                     tags TEXT NOT NULL DEFAULT '',
                     embed_metadata INTEGER NOT NULL DEFAULT 0 CHECK (embed_metadata IN (0, 1)),
+                    embed_thumbnail INTEGER NOT NULL DEFAULT 0 CHECK (embed_thumbnail IN (0, 1)),
                     split_chapters INTEGER NOT NULL DEFAULT 0 CHECK (split_chapters IN (0, 1)),
                     embed_subtitles INTEGER NOT NULL DEFAULT 0 CHECK (embed_subtitles IN (0, 1)),
                     chapter_paths TEXT NOT NULL DEFAULT '[]'
@@ -295,6 +299,7 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS idx_playlist_subscription_entries_pending
                     ON playlist_subscription_entries(subscription_id, state, available);",
             )?;
+            download_sessions::initialize(connection)?;
             let has_archive_chapter_paths = {
                 let mut statement = connection.prepare("PRAGMA table_info(media_archive)")?;
                 let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
@@ -398,6 +403,7 @@ impl Store {
                 ("notes", "TEXT NOT NULL DEFAULT ''"),
                 ("tags", "TEXT NOT NULL DEFAULT ''"),
                 ("embed_metadata", "INTEGER NOT NULL DEFAULT 0"),
+                ("embed_thumbnail", "INTEGER NOT NULL DEFAULT 0"),
                 ("split_chapters", "INTEGER NOT NULL DEFAULT 0"),
                 ("chapter_paths", "TEXT NOT NULL DEFAULT '[]'"),
                 ("embed_subtitles", "INTEGER NOT NULL DEFAULT 0"),
@@ -492,7 +498,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
+            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -505,7 +511,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
             :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
-            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy
+            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy, :embed_thumbnail
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -536,7 +542,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
             video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
             range_end_seconds=excluded.range_end_seconds, embed_metadata=excluded.embed_metadata,
-            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy",
+            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy, embed_thumbnail=excluded.embed_thumbnail",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -582,6 +588,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":range_start": record.range_start_seconds,
             ":range_end": record.range_end_seconds,
             ":embed_metadata": record.embed_metadata,
+            ":embed_thumbnail": record.embed_thumbnail,
             ":embed_subtitles": record.embed_subtitles,
             ":split_chapters": record.split_chapters,
             ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
@@ -682,7 +689,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -735,6 +742,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 chapter_paths: serde_json::from_str(&row.get::<_, String>(44)?).unwrap_or_default(),
                 embed_subtitles: row.get(45)?,
                 video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
+                embed_thumbnail: row.get(47)?,
             })
         })
         .optional()?;
@@ -761,7 +769,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -818,6 +826,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             chapter_paths: serde_json::from_str(&row.get::<_, String>(44)?).unwrap_or_default(),
             embed_subtitles: row.get(45)?,
             video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
+            embed_thumbnail: row.get(47)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)

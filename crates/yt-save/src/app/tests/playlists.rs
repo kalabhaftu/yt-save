@@ -41,6 +41,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
     let presets = DownloadPresets {
         split_chapters: false,
         embed_metadata: false,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,

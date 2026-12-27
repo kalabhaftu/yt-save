@@ -547,6 +547,8 @@ pub struct DownloadPresets {
     #[serde(default)]
     pub embed_metadata: bool,
     #[serde(default)]
+    pub embed_thumbnail: bool,
+    #[serde(default)]
     pub embed_subtitles: bool,
     #[serde(default)]
     pub range_start_seconds: Option<f64>,
@@ -802,6 +804,7 @@ impl DownloadPresets {
         Self {
             split_chapters: false,
             embed_metadata: false,
+            embed_thumbnail: false,
             embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
@@ -835,6 +838,7 @@ impl DownloadPresets {
         Self {
             split_chapters: false,
             embed_metadata: false,
+            embed_thumbnail: false,
             embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
@@ -1394,6 +1398,7 @@ pub struct DownloadRecord {
     /// Verified chapter output files, in playback order.
     pub chapter_paths: Vec<String>,
     pub embed_metadata: bool,
+    pub embed_thumbnail: bool,
     pub embed_subtitles: bool,
     pub notes: String,
     pub tags: String,
@@ -1483,6 +1488,7 @@ impl DownloadRecord {
             split_chapters: false,
             chapter_paths: Vec::new(),
             embed_metadata: false,
+            embed_thumbnail: false,
             embed_subtitles: false,
             notes: String::new(),
             tags: String::new(),

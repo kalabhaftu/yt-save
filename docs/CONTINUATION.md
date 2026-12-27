@@ -27,6 +27,13 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 - Opt-in metadata embedding uses yt-dlp and FFmpeg, with source URL/description disclosure. Sidecar-only jobs ignore the preference. Windows destination preflight checks available space using reported item sizes and processing reserves. Unknown sizes receive a minimum-reserve check. Drive disappearance during an active download still requires recovery work.
 
+## Current development slice
+
+- Added queue health sampling, audio artwork embedding, an advisory preflight panel, named download sessions, and local metadata editing through a new verified copy.
+- Session membership is assigned explicitly to unassigned queued jobs. Preflight does not infer final filenames or playlist duplicates. Local tag edits require a filesystem supporting hard links.
+- Playlist snapshot and smart retry modules are being developed separately and require integration and verification before they are considered implemented.
+- Windows UI, live downloads, and installer acceptance remain pending. See FEATURE_MATRIX.md for limitations.
+
 ## Latest implementation
 
 - Quiet mode caps newly started jobs at one concurrent transfer and 500 KB/s per job during an optional daily window. It suppresses clipboard popups and completion sound/notification.

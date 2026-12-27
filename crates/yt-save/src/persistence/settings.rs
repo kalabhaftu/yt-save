@@ -224,6 +224,9 @@ impl Store {
                     video_quality.as_deref(),
                     speed_limit.as_deref(),
                 );
+                presets.embed_thumbnail =
+                    setting_value(connection, "new_download_embed_thumbnail")?.as_deref()
+                        == Some("true");
                 presets.embed_metadata = setting_value(connection, "new_download_embed_metadata")?
                     .as_deref()
                     == Some("true");
@@ -886,6 +889,7 @@ impl Store {
                         ('new_download_range_end', :range_end, :updated),
                         ('new_download_embed_subtitles', :embed_subtitles, :updated),
                         ('new_download_embed_metadata', :embed_metadata, :updated),
+                        ('new_download_embed_thumbnail', :embed_thumbnail, :updated),
                         ('new_download_split_chapters', :split_chapters, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
@@ -903,6 +907,7 @@ impl Store {
                         ":range_start": presets.range_start_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":embed_metadata": presets.embed_metadata.to_string(),
+                        ":embed_thumbnail": presets.embed_thumbnail.to_string(),
                         ":embed_subtitles": presets.embed_subtitles.to_string(),
                         ":split_chapters": presets.split_chapters.to_string(),
                         ":updated": updated_at,

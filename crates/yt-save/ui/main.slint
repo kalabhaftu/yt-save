@@ -1,3 +1,5 @@
+import { SessionsPanel, SessionRow, SessionJobRow } from "sessions.slint";
+export { SessionRow, SessionJobRow } from "sessions.slint";
 import { CheckBox, ComboBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 
 struct DownloadRowData {
@@ -166,6 +168,7 @@ export component MainWindow inherits Window {
     in-out property <string> range-start: "";
     in-out property <string> range-end: "";
     in-out property <bool> embed-metadata: false;
+    in-out property <bool> embed-thumbnail: false;
     in-out property <bool> embed-subtitles: false;
     in-out property <bool> split-chapters: false;
     in-out property <string> status-message: "Paste a media URL to get started.";
@@ -175,6 +178,7 @@ export component MainWindow inherits Window {
     in-out property <bool> confirm-configuration-import: false;
     in-out property <bool> configuration-import-pending: false;
     in-out property <string> queue-summary: "No pending work";
+    in-out property <string> download-health: "Checking download health…";
     in property <bool> can-pause-all: false;
     in property <bool> can-resume-all: false;
     in property <bool> can-cancel-all: false;
@@ -195,6 +199,16 @@ export component MainWindow inherits Window {
     in-out property <string> inspector-report: "";
     in-out property <bool> show-subscriptions: false;
     in-out property <bool> show-inbox: false;
+    in-out property <bool> show-sessions: false;
+    in property <[SessionRow]> session-rows: [];
+    in property <[SessionJobRow]> session-job-rows: [];
+    in property <string> session-selected-id: "";
+    in property <string> session-message: "";
+    callback session-create-requested(string);
+    callback session-select-requested(string);
+    callback session-assign-requested(string);
+    callback session-delete-requested(string);
+    callback session-apply-requested(string);
     in-out property <string> bandwidth-profile: "Unlimited";
     in-out property <string> bandwidth-custom-speed: "Unlimited";
     in-out property <string> battery-min-percent: "0";
@@ -248,6 +262,16 @@ export component MainWindow inherits Window {
     in-out property <string> transcript-preview: "";
     in-out property <bool> transcript-timestamps: true;
     in-out property <bool> transcript-busy: false;
+    in-out property <string> media-tags-id: "";
+    in-out property <string> media-tags-title: "";
+    in-out property <string> media-tags-artist: "";
+    in-out property <string> media-tags-album: "";
+    in-out property <string> media-tags-track: "";
+    in-out property <string> media-tags-date: "";
+    in-out property <string> media-tags-description: "";
+    in-out property <string> media-tags-comment: "";
+    in-out property <string> media-tags-status: "";
+    in-out property <bool> media-tags-busy: false;
     in-out property <string> verification-id: "";
     in-out property <string> verification-title: "";
     in-out property <string> verification-report: "";
@@ -287,6 +311,7 @@ export component MainWindow inherits Window {
     in-out property <bool> app-update-install-ready: false;
     in-out property <bool> app-update-installing: false;
     in-out property <string> analyzed-title: "";
+    in-out property <string> preflight-summary: "";
     in property <string> analyzed-copy-text: "";
     in-out property <string> analyzed-details: "";
     in-out property <string> analyzed-description: "";
@@ -313,6 +338,7 @@ export component MainWindow inherits Window {
     in property <[PlaylistSubscriptionEntryRowData]> playlist-subscription-entries: [];
 
     callback analyze-requested(string);
+    callback preflight-requested();
     callback copy-media-information-requested();
     callback cookie-sign-in-requested(string);
     callback cookie-clear-requested(string);
@@ -360,6 +386,7 @@ export component MainWindow inherits Window {
     callback video-output-preferences-changed(string, string);
     callback time-range-save-requested(string, string);
     callback embed-metadata-changed(bool);
+    callback embed-thumbnail-changed(bool);
     callback embed-subtitles-changed(bool);
     callback split-chapters-changed(bool);
     callback choose-download-directory-requested();
@@ -385,6 +412,8 @@ export component MainWindow inherits Window {
     callback transcript-open-requested(string);
     callback transcript-search-requested(string);
     callback transcript-export-requested(string, bool);
+    callback library-media-tags-open-requested(string);
+    callback library-media-tags-save-requested(string, string, string, string, string, string, string, string);
     callback library-verify-requested(string);
     callback library-trim-requested(string, string, string);
     callback library-trim-cancel-requested();
@@ -591,14 +620,14 @@ export component MainWindow inherits Window {
                     Rectangle {
                         height: 42px;
                         border-radius: 9px;
-                        background: !root.show-library && !root.show-subscriptions && !root.show-inbox ? #23243a : #171b28;
+                        background: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions ? #23243a : #171b28;
                         HorizontalLayout {
                             padding-left: 12px;
                             spacing: 10px;
                             Text { text: "↓"; color: #a79aff; font-size: 18px; vertical-alignment: center; }
-                            Text { text: "Downloads"; color: !root.show-library && !root.show-subscriptions && !root.show-inbox ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: "Downloads"; color: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = false; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = false; root.show-sessions = false; } }
                     }
 
                     Rectangle {
@@ -611,7 +640,7 @@ export component MainWindow inherits Window {
                             Text { text: "▣"; color: #a79aff; font-size: 16px; vertical-alignment: center; }
                             Text { text: "Library"; color: root.show-library ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = true; root.show-subscriptions = false; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = true; root.show-subscriptions = false; root.show-sessions = false; } }
                     }
 
                     Rectangle {
@@ -624,7 +653,7 @@ export component MainWindow inherits Window {
                             Text { text: "↻"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
                             Text { text: "Subscriptions"; color: root.show-subscriptions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = true; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = true; root.show-sessions = false; } }
                     }
 
                     Rectangle {
@@ -637,9 +666,21 @@ export component MainWindow inherits Window {
                             Text { text: "▤"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
                             Text { text: "Inbox"; color: root.show-inbox ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = true; root.inbox-opened(); } }
+                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = true; root.show-sessions = false; root.inbox-opened(); } }
                     }
 
+                    Rectangle {
+                        height: 42px;
+                        border-radius: 9px;
+                        background: root.show-sessions ? #23243a : #171b28;
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            spacing: 10px;
+                            Text { text: "+"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
+                            Text { text: "Sessions"; color: root.show-sessions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                        }
+                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = false; root.show-sessions = true; root.session-select-requested(root.session-selected-id); } }
+                    }
                     Rectangle { vertical-stretch: 1; }
 
                     Rectangle {
@@ -991,6 +1032,47 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    if root.media-tags-id != "" : Rectangle {
+                        height: 205px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Edit media metadata · creates a new copy"; color: #e4e6ef; font-size: 13px; font-weight: 600; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                LineEdit { text <=> root.media-tags-title; placeholder-text: "Title"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                                LineEdit { text <=> root.media-tags-artist; placeholder-text: "Artist"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                                LineEdit { text <=> root.media-tags-album; placeholder-text: "Album"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                            }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                LineEdit { text <=> root.media-tags-track; placeholder-text: "Track"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                                LineEdit { text <=> root.media-tags-date; placeholder-text: "Date"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                                LineEdit { text <=> root.media-tags-description; placeholder-text: "Description"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                                LineEdit { text <=> root.media-tags-comment; placeholder-text: "Comment"; horizontal-stretch: 1; enabled: !root.media-tags-busy; }
+                            }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text { text: root.media-tags-status; color: #9aa2b8; font-size: 11px; overflow: elide; horizontal-stretch: 1; vertical-alignment: center; }
+                                ActionButton {
+                                    label: "Save edited copy";
+                                    primary: true;
+                                    is-enabled: !root.media-tags-busy;
+                                    clicked => {
+                                        root.media-tags-busy = true;
+                                        root.media-tags-status = "Writing and verifying a new copy…";
+                                        root.library-media-tags-save-requested(root.media-tags-id, root.media-tags-title, root.media-tags-artist, root.media-tags-album, root.media-tags-track, root.media-tags-date, root.media-tags-description, root.media-tags-comment);
+                                    }
+                                }
+                                ActionButton { label: "Close"; is-enabled: !root.media-tags-busy; clicked => { root.media-tags-id = ""; } }
+                            }
+                        }
+                    }
                     if root.verification-id != "" : Rectangle {
                         height: 190px;
                         background: #151925;
@@ -1159,6 +1241,18 @@ export component MainWindow inherits Window {
                                             root.trim-start = "0";
                                             root.trim-end = "";
                                             root.trim-status = "";
+                                        }
+                                    }
+                                    if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
+                                        label: "Edit tags";
+                                        button-height: 30px;
+                                        button-min-width: 72px;
+                                        is-enabled: !root.media-tags-busy;
+                                        clicked => {
+                                            root.media-tags-id = entry.id;
+                                            root.media-tags-busy = true;
+                                            root.media-tags-status = "Reading local metadata…";
+                                            root.library-media-tags-open-requested(entry.id);
                                         }
                                     }
                                     if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
@@ -1478,6 +1572,18 @@ export component MainWindow inherits Window {
                     }
                 }
 
+                if root.show-sessions : SessionsPanel {
+                    sessions: root.session-rows;
+                    jobs: root.session-job-rows;
+                    selected-id: root.session-selected-id;
+                    message: root.session-message;
+                    create-requested(name) => { root.session-create-requested(name); }
+                    select-requested(id) => { root.session-select-requested(id); }
+                    assign-requested(id) => { root.session-assign-requested(id); }
+                    delete-requested(id) => { root.session-delete-requested(id); }
+                    apply-requested(id) => { root.session-apply-requested(id); root.show-sessions = false; }
+                }
+
                 if root.show-inbox : VerticalLayout {
                     padding: 36px;
                     spacing: 14px;
@@ -1539,7 +1645,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if !root.show-library && !root.show-subscriptions && !root.show-inbox : VerticalLayout {
+                if !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions : VerticalLayout {
                     padding-top: 20px;
                     padding-bottom: 20px;
                     padding-left: 36px;
@@ -2053,6 +2159,20 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 height: 36px;
                                 spacing: 8px;
+                                Text { text: "Artwork"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                CheckBox {
+                                    text: "Embed thumbnail in audio";
+                                    enabled: root.audio-only;
+                                    checked: root.embed-thumbnail;
+                                    toggled => {
+                                        root.embed-thumbnail = self.checked;
+                                        root.embed-thumbnail-changed(self.checked);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
                                 Text { text: "Chapters"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
                                 CheckBox {
                                     text: "Split into chapter files";
@@ -2487,8 +2607,8 @@ export component MainWindow inherits Window {
 
                     if root.analyzed-title != "" : Rectangle {
                         height: root.analyzed-is-playlist
-                            ? (root.show-playlist-range-controls ? 284px : 250px) + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px)
-                            : 92px + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + (!root.multiple-links-mode && (root.format-choices.length > 1 || root.format-choice-list-truncated) ? 40px : 0px);
+                            ? (root.show-playlist-range-controls ? 284px : 250px) + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + 34px + (root.preflight-summary != "" ? 108px : 0px)
+                            : 92px + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + (!root.multiple-links-mode && (root.format-choices.length > 1 || root.format-choice-list-truncated) ? 40px : 0px) + 34px + (root.preflight-summary != "" ? 108px : 0px);
                         background: #121722;
                         border-width: 1px;
                         border-color: #2a3041;
@@ -2512,6 +2632,26 @@ export component MainWindow inherits Window {
                                 }
                             }
                             Text { text: root.analyzed-details; color: #8c95ad; font-size: 12px; }
+                            HorizontalLayout {
+                                height: 28px;
+                                ActionButton {
+                                    label: "Check preflight";
+                                    button-height: 26px;
+                                    button-min-width: 110px;
+                                    clicked => { root.preflight-requested(); }
+                                }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.preflight-summary != "" : ScrollView {
+                                height: 102px;
+                                Text {
+                                    text: root.preflight-summary;
+                                    color: #a1a9bd;
+                                    font-size: 11px;
+                                    wrap: word-wrap;
+                                    width: parent.width;
+                                }
+                            }
                             if root.analyzed-description != "" : Text {
                                 text: root.analyzed-description;
                                 height: 42px;
@@ -2733,6 +2873,12 @@ export component MainWindow inherits Window {
                                 clicked => { root.clear-completed-requested(); }
                             }
                             Text { text: root.queue-summary; color: #a1a8bb; font-size: 11px; vertical-alignment: center; }
+                        }
+                        Text {
+                            text: "Health · " + root.download-health;
+                            color: #a1a8bb;
+                            font-size: 11px;
+                            wrap: word-wrap;
                         }
                         HorizontalLayout {
                             height: 30px;

@@ -3,6 +3,13 @@
 ## Recent implementation
 
 | Feature | Behavior | Verification and limits |
+
+| Download health | Queue reports observed throughput, stalled transfers, retry and processing counts, network state and unavailable tools. | Samples every 15 seconds and probes dependencies every minute. Stalls require 60 seconds of unchanged observed progress. Windows runtime acceptance remains pending. |
+| Download preflight | Check the analyzed source against current settings, local destination, dependency readiness and recorded duplicate identities. | Advisory only. File access checks do not establish Windows write ACLs. Playlist duplicates and final filenames are not checked when unknown. |
+| Download sessions | Save named settings and destinations, apply defaults, assign unassigned queued jobs, and view session jobs and counts. | SQLite fixtures cover membership and deletion. New jobs are assigned explicitly; removing a session retains jobs and files. Windows interaction remains pending. |
+| Local metadata editing | Library reads container tags and creates a verified edited copy through FFmpeg/FFprobe. | Original files are preserved. Publishing requires hard-link support in the destination filesystem. Container tag support and Windows acceptance remain pending. |
+| Audio artwork | Optional audio thumbnail embedding uses yt-dlp and checks for an attached image with FFprobe. | Unsupported explicit formats are rejected. Missing or unverifiable artwork produces a warning and retains the audio. Live extraction remains unverified. |
+
 | --- | --- | --- |
 | Quiet mode | Optional daily window limits new jobs to one concurrent download and at most 500 KB/s per job. Suppresses clipboard popups and completion sounds and notifications. | Policy fixtures cover limits. Existing jobs retain their original limits. Errors remain visible. |
 | Clipboard history | Explicitly opt in to save recognized media links locally, select and batch queue them from Inbox, or clear them. | A separate local SQLite file excludes links from ordinary backups. Recognition is conservative and rejects common credential parameters. Clipboard monitoring must also be enabled. |

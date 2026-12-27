@@ -1,0 +1,93 @@
+import { LineEdit, ListView } from "std-widgets.slint";
+
+export struct SessionRow {
+    id: string,
+    label: string,
+    summary: string,
+}
+
+export struct SessionJobRow {
+    label: string,
+    status: string,
+}
+
+export component SessionsPanel inherits Rectangle {
+    in property <[SessionRow]> sessions;
+    in property <[SessionJobRow]> jobs;
+    in property <string> selected-id;
+    in property <string> message;
+    callback create-requested(string);
+    callback select-requested(string);
+    callback assign-requested(string);
+    callback delete-requested(string);
+    callback apply-requested(string);
+    background: #10131c;
+    border-radius: 12px;
+    VerticalLayout {
+        padding: 16px;
+        spacing: 10px;
+        Text { text: "Download sessions"; color: #e9eaf1; font-size: 20px; font-weight: 600; }
+        Text { text: "Save current download settings and organize queued jobs by session."; color: #9aa2b8; font-size: 12px; }
+        HorizontalLayout {
+            height: 34px;
+            spacing: 8px;
+            name-input := LineEdit { placeholder-text: "Session name"; horizontal-stretch: 1; }
+            Rectangle {
+                width: 150px;
+                background: #5146b6;
+                border-radius: 8px;
+                Text { text: "Save current settings"; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea { clicked => { root.create-requested(name-input.text); } }
+            }
+        }
+        Text { text: root.message; color: #a9a1ed; font-size: 11px; wrap: word-wrap; }
+        Text { text: "Sessions"; color: #d9dce7; font-weight: 600; }
+        ListView {
+            height: 160px;
+            for session in root.sessions : Rectangle {
+                height: 44px;
+                background: session.id == root.selected-id ? #29274a : #171b28;
+                VerticalLayout {
+                    padding-left: 10px;
+                    Text { text: session.label; color: #e9eaf1; font-weight: 600; }
+                    Text { text: session.summary; color: #9aa2b8; font-size: 11px; }
+                }
+                TouchArea { clicked => { root.select-requested(session.id); } }
+            }
+        }
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            for action in ["Refresh", "Apply defaults", "Assign unassigned queued", "Remove session"] : Rectangle {
+                horizontal-stretch: 1;
+                background: root.selected-id == "" ? #171b28 : #232638;
+                border-radius: 8px;
+                Text { text: action; color: #e9eaf1; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+                TouchArea {
+                    enabled: action == "Refresh" || root.selected-id != "";
+                    clicked => {
+                        if action == "Refresh" { root.select-requested(root.selected-id); }
+                        else if action == "Apply defaults" { root.apply-requested(root.selected-id); }
+                        else if action == "Assign unassigned queued" { root.assign-requested(root.selected-id); }
+                        else { root.delete-requested(root.selected-id); }
+                    }
+                }
+            }
+        }
+        Text { text: "Jobs in selected session"; color: #d9dce7; font-weight: 600; }
+        ListView {
+            vertical-stretch: 1;
+            for job in root.jobs : Rectangle {
+                height: 32px;
+                background: #171b28;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    Text { text: job.label; color: #e9eaf1; horizontal-stretch: 1; overflow: elide; vertical-alignment: center; }
+                    Text { text: job.status; color: #9aa2b8; font-size: 11px; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}

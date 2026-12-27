@@ -738,6 +738,7 @@ async fn startup_requeues_saved_and_interrupted_downloads() {
     let saved_presets = DownloadPresets {
         split_chapters: false,
         embed_metadata: false,
+        embed_thumbnail: false,
         embed_subtitles: false,
         range_start_seconds: None,
         range_end_seconds: None,

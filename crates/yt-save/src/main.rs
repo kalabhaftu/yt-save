@@ -18,8 +18,10 @@ mod cookie_auth;
 mod dependencies;
 mod disk_policy;
 mod disk_space;
+mod download_health;
 mod engine;
 mod history;
+mod local_metadata;
 mod model;
 mod network_policy;
 mod persistence;
@@ -28,6 +30,7 @@ mod quiet_policy;
 mod scheduled_limits;
 #[cfg(windows)]
 mod single_instance;
+mod smart_preflight;
 #[cfg(windows)]
 mod window_activation;
 mod yt_dlp_update;

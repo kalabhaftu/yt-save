@@ -61,6 +61,7 @@ pub(crate) struct DownloadOptions {
     split_chapters: bool,
     chapter_attempt_id: uuid::Uuid,
     embed_metadata: bool,
+    embed_thumbnail: bool,
     embed_subtitles: bool,
     range_start_seconds: Option<f64>,
     range_end_seconds: Option<f64>,
@@ -89,6 +90,7 @@ impl Default for DownloadOptions {
             split_chapters: false,
             chapter_attempt_id: uuid::Uuid::new_v4(),
             embed_metadata: false,
+            embed_thumbnail: false,
             embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
@@ -123,6 +125,7 @@ impl DownloadOptions {
             split_chapters: false,
             chapter_attempt_id: uuid::Uuid::new_v4(),
             embed_metadata: false,
+            embed_thumbnail: false,
             embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
@@ -159,6 +162,11 @@ impl DownloadOptions {
 
     pub(crate) fn with_embed_metadata(mut self, enabled: bool) -> Self {
         self.embed_metadata = enabled;
+        self
+    }
+
+    pub(crate) fn with_embed_thumbnail(mut self, enabled: bool) -> Self {
+        self.embed_thumbnail = enabled;
         self
     }
 
@@ -285,6 +293,7 @@ pub struct DownloadResult {
     pub chapter_paths: Vec<String>,
     /// Actual format reported by yt-dlp, without URLs or other request details.
     pub selected_format: Option<String>,
+    pub artwork_warning: Option<String>,
 }
 
 #[derive(Debug)]
@@ -575,6 +584,7 @@ impl DownloadEngine {
             options.output_directory.clone().unwrap_or_else(|| self.output_directory.clone());
         let download_mode = options.mode;
         let embed_subtitles = options.embed_subtitles;
+        let embed_thumbnail = options.embed_thumbnail;
         let chapter_directory = if options.split_chapters {
             Some(chapter_output_directory(&sidecar_output_directory, &options)?)
         } else {
@@ -708,10 +718,20 @@ impl DownloadEngine {
                     self.verify_embedded_subtitles(Path::new(path)).await?;
                 }
             }
+            let mut artwork_warning = None;
+            if embed_thumbnail {
+                for path in &chapter_paths {
+                    if !self.has_embedded_artwork(Path::new(path)).await.unwrap_or(false) {
+                        artwork_warning = Some("Artwork could not be verified in every chapter output. The audio files were kept.".to_owned());
+                        break;
+                    }
+                }
+            }
             return Ok(EngineOutcome::Completed(DownloadResult {
                 output_path: chapter_paths.first().cloned(),
                 chapter_paths,
                 selected_format,
+                artwork_warning,
             }));
         }
         let output_path = self
@@ -720,10 +740,18 @@ impl DownloadEngine {
         if embed_subtitles {
             self.verify_embedded_subtitles(Path::new(&output_path)).await?;
         }
+        let artwork_warning = if embed_thumbnail
+            && !self.has_embedded_artwork(Path::new(&output_path)).await.unwrap_or(false)
+        {
+            Some("Artwork was requested but could not be verified. The audio file was kept; the source may not provide a compatible thumbnail.".to_owned())
+        } else {
+            None
+        };
         Ok(EngineOutcome::Completed(DownloadResult {
             output_path: Some(output_path),
             chapter_paths: Vec::new(),
             selected_format,
+            artwork_warning,
         }))
     }
 
@@ -822,6 +850,36 @@ impl DownloadEngine {
         }
 
         Ok(path.to_string_lossy().into_owned())
+    }
+
+    async fn has_embedded_artwork(&self, path: &Path) -> Result<bool> {
+        let mut command = Command::new(&self.dependencies.ffprobe);
+        command
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type:stream_disposition=attached_pic:stream_tags=mimetype,filename",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .map_err(|_| anyhow::anyhow!("FFprobe artwork validation timed out."))?
+            .context("start FFprobe artwork validation")?;
+        if !output.status.success() {
+            bail!("FFprobe could not validate embedded artwork.");
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("parse FFprobe artwork validation output")?;
+        Ok(has_artwork_stream(&value))
     }
 
     async fn verify_embedded_subtitles(&self, path: &Path) -> Result<()> {
@@ -968,6 +1026,21 @@ impl DownloadEngine {
             }
             if normalize_subtitle_languages(&options.subtitle_languages).is_none() {
                 bail!("Enter one or more subtitle language codes, such as en or en,fr.");
+            }
+        }
+        if options.embed_thumbnail {
+            if options.mode != DownloadMode::AudioOnly {
+                bail!("Embedding artwork is available for audio downloads only.");
+            }
+            if matches!(options.audio_format, AudioFormat::Aac | AudioFormat::Wav) {
+                bail!(
+                    "The selected audio format does not support embedded artwork. Choose MP3, M4A, ALAC, Opus, Vorbis or FLAC."
+                );
+            }
+            if !self.dependencies.ffmpeg.is_file() || !self.dependencies.ffprobe.is_file() {
+                bail!(
+                    "Embedding and verifying artwork requires the bundled FFmpeg and FFprobe tools."
+                );
             }
         }
         if options.embed_metadata {
@@ -1181,6 +1254,9 @@ impl DownloadEngine {
                     .arg(format!("after_move:{OUTPUT_PREFIX}%(filepath)s"));
             }
             DownloadMode::AudioOnly => {
+                if options.embed_thumbnail {
+                    command.arg("--embed-thumbnail");
+                }
                 command
                     .arg("--format")
                     .arg(options.selected_format_id.as_deref().unwrap_or("bestaudio"));
@@ -1347,6 +1423,26 @@ where
     } else if !line.trim().is_empty() {
         debug!("yt-dlp emitted status output");
     }
+}
+
+fn has_artwork_stream(value: &serde_json::Value) -> bool {
+    value.get("streams").and_then(serde_json::Value::as_array).is_some_and(|streams| {
+        streams.iter().any(|stream| {
+            let attached_picture = stream
+                .get("disposition")
+                .and_then(|disposition| disposition.get("attached_pic"))
+                .and_then(serde_json::Value::as_i64)
+                == Some(1);
+            let attachment = stream.get("codec_type").and_then(serde_json::Value::as_str)
+                == Some("attachment")
+                && stream
+                    .get("tags")
+                    .and_then(|tags| tags.get("mimetype"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|mime| mime.to_ascii_lowercase().starts_with("image/"));
+            attached_picture || attachment
+        })
+    })
 }
 
 fn parse_selected_format(value: &str) -> Option<String> {
@@ -2893,5 +2989,25 @@ mod tests {
         );
         assert!(error.contains("Media processing needs the bundled FFmpeg and FFprobe"));
         assert!(!error.contains("media was not found"));
+    }
+}
+
+#[cfg(test)]
+mod artwork_validation_tests {
+    use super::has_artwork_stream;
+    use serde_json::json;
+
+    #[test]
+    fn artwork_requires_an_attached_picture_or_image_attachment() {
+        assert!(has_artwork_stream(&json!({"streams": [
+            {"codec_type":"video", "disposition":{"attached_pic":1}}
+        ]})));
+        assert!(has_artwork_stream(&json!({"streams": [
+            {"codec_type":"attachment", "tags":{"mimetype":"image/jpeg"}}
+        ]})));
+        assert!(!has_artwork_stream(&json!({"streams": [
+            {"codec_type":"video", "disposition":{"attached_pic":0}},
+            {"codec_type":"attachment", "tags":{"mimetype":"application/octet-stream"}}
+        ]})));
     }
 }

@@ -90,6 +90,33 @@ fn media_variant(record: &DownloadRecord) -> String {
 }
 
 impl Store {
+    /// Check recorded identities without probing output paths, which may be on network drives.
+    pub async fn has_recorded_media_match(&self, record: &DownloadRecord) -> Result<bool> {
+        let Some(identity) = media_identity(record) else {
+            return Ok(false);
+        };
+        let variant = media_variant(record);
+        let record = record.clone();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.with_connection(|connection| {
+            let mut statement = connection.prepare(
+                "SELECT id FROM downloads WHERE media_identity = ?1 AND id != ?2
+                 AND status IN ('Queued', 'Waiting for retry', 'Waiting for schedule',
+                                'Paused', 'Pausing', 'Analyzing', 'Downloading', 'Post-processing')",
+            )?;
+            let ids = statement.query_map(rusqlite::params![identity, record.id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for id in ids {
+                if let Some(existing) = load_download_by_id(connection, &id)?
+                    && media_variant(&existing) == variant
+                { return Ok(true); }
+            }
+            Ok(connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM media_archive WHERE media_identity = ?1 AND variant = ?2)",
+                rusqlite::params![identity, variant], |row| row.get(0),
+            )?)
+        })).await.context("join recorded media match")?
+    }
     /// Find a matching active job or completed archive entry. Failed and
     /// canceled jobs do not suppress a new download.
     pub async fn find_duplicate_media(

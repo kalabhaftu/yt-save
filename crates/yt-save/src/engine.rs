@@ -342,6 +342,9 @@ pub(crate) enum JobSignal {
 }
 
 impl DownloadEngine {
+    pub(crate) fn ffprobe_path(&self) -> &Path {
+        &self.dependencies.ffprobe
+    }
     pub fn new(dependencies: DependencyPaths, output_directory: PathBuf) -> Self {
         let yt_dlp_path = Arc::new(RwLock::new(dependencies.yt_dlp.clone()));
         Self {
@@ -1205,6 +1208,11 @@ impl DownloadEngine {
             .arg(format!(
                 "download:{PROGRESS_PREFIX}%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s"
             ))
+            .arg("--progress-template")
+            .arg(format!(
+                "postprocess:{}%(progress.postprocessor)s|%(progress.status)s",
+                crate::postprocess::PROGRESS_PREFIX
+            ))
             .arg("--paths")
             .arg(format!("home:{}", output_directory.display()))
             .arg("--output")
@@ -1436,6 +1444,17 @@ where
         if let Some(progress) = parse_progress_line(encoded) {
             on_progress(progress);
         }
+    } else if let Some(event) = crate::postprocess::parse_line(line) {
+        on_progress(ProgressUpdate {
+            status: Some(format!(
+                "postprocess:{}",
+                match event.phase {
+                    crate::postprocess::Phase::Started => event.stage.label(),
+                    crate::postprocess::Phase::Finished => "Post-processing",
+                }
+            )),
+            ..ProgressUpdate::default()
+        });
     } else if let Some(path) = line.strip_prefix(OUTPUT_PREFIX) {
         *output_path = Some(path.to_owned());
     } else if let Some(subtitles) = line.strip_prefix(SUBTITLE_OUTPUT_PREFIX) {

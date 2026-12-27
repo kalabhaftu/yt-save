@@ -97,3 +97,14 @@ Statuses describe evidence in the current repository. **Implemented, unverified*
 
 | Metadata embedding | Opt-in checkbox with disclosure of embedded fields | yt-dlp embeds supported metadata and chapters through FFmpeg; info JSON attachment is disabled | Saved per job and preset; sidecar modes ignore the preference | Release suite passed with 232 passed and 1 ignored | Live container and metadata compatibility remain unverified | Implemented, unverified |
 | Destination space preflight | Reports inaccessible destinations and insufficient space | Windows available-to-caller probe checks reported item size plus processing reserve; unknown size checks only the reserve | Queue failure retains job for manual retry | Release suite passed including space boundaries, overflow and Windows probe tests | Drive removal during an active download and automatic recovery remain unimplemented | Implemented, unverified |
+
+## Current development slice
+
+| Feature | Implementation and limits | Status |
+| --- | --- | --- |
+| Queue rules | Opt-in ordered rules match mode, host, playlist state and known size. Actions set an absolute destination, next local-time schedule or per-host concurrency cap. Explicit choices take precedence and the first matching rule supplying each action wins. | Release suite passed. Applied to new jobs. Unknown sizes do not satisfy size conditions. |
+| Batch preview | Analyze a batch, filter the preview, select eligible entries and review the known size estimate before queueing. | Implemented, verification pending. Unknown sizes remain unknown. Preview metadata is cached for up to five minutes. |
+| Storage profiles | Named absolute roots define minimum free space and whether unavailable destinations hold or fail new work. Matching uses path components. | Implemented, verification pending. Profiles do not identify physical devices or resolve symlinks. Network probes have a timeout. |
+| Output integrity | Completed outputs and chapter files receive local existence and size checks, with FFprobe stream checks for media and duration comparison where applicable. Results are stored separately in item details. | Implemented, verification pending. Failed or inconclusive checks preserve files. No remote checksum or frame-by-frame validation is assumed. |
+| Post-processing stages | yt-dlp progress events map known processors to merge, conversion, tagging, artwork, subtitle, chapter and move labels. | Implemented, verification pending. Unknown processors display generic post-processing; labels depend on events emitted by yt-dlp. |
+| Command palette | Search a fixed catalog of navigation commands. The in-app shortcut defaults to Ctrl+K and can be changed in Inbox. | Implemented, verification pending. Requires Ctrl or Alt plus a letter; reserved editing shortcuts are rejected. It is not a global Windows hotkey. |

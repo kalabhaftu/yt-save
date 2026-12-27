@@ -23,6 +23,7 @@ const AUTOMATIC_FORMAT_CHOICE: &str = "Automatic (quality preset)";
 
 pub(crate) mod after_queue;
 mod backup;
+mod batch_preview;
 mod clipboard_popup;
 #[cfg(windows)]
 mod cookie_login;
@@ -34,7 +35,9 @@ mod local_trim;
 mod media_tools;
 mod metadata_copy;
 mod organization;
+mod playlist_queue_rules;
 mod preflight;
+mod queue_rules;
 mod sessions;
 mod temp_inspector;
 mod transcript;
@@ -1306,6 +1309,67 @@ pub fn run() -> Result<()> {
         .with_cookie_store(cookie_store.clone());
     let handle = runtime.handle().clone();
     let window = MainWindow::new().context("create main window")?;
+    let palette_shortcut =
+        runtime.block_on(store.load_palette_shortcut()).unwrap_or_else(|error| {
+            error!(%error, "load palette shortcut; using default");
+            Default::default()
+        });
+    let palette_shortcut_state = Arc::new(Mutex::new(palette_shortcut.clone()));
+    set_palette_shortcut_fields(&window, &palette_shortcut);
+    let palette_match_state = palette_shortcut_state.clone();
+    window.on_palette_shortcut_matches(move |text, control, alt, shift| {
+        palette_match_state
+            .lock()
+            .is_ok_and(|shortcut| shortcut.matches(&text, control, alt, shift))
+    });
+    let palette_store = store.clone();
+    let palette_handle = handle.clone();
+    let palette_weak = window.as_weak();
+    window.on_palette_shortcut_save_requested(move |control, alt, shift, key| {
+        let shortcut =
+            match crate::command_palette::PaletteShortcut::from_settings(control, alt, shift, &key)
+            {
+                Ok(shortcut) => shortcut,
+                Err(message) => {
+                    if let Some(window) = palette_weak.upgrade() {
+                        window.set_status_message(message.into());
+                    }
+                    return;
+                }
+            };
+        let store = palette_store.clone();
+        let state = palette_shortcut_state.clone();
+        let weak = palette_weak.clone();
+        palette_handle.spawn(async move {
+            let result = store.set_palette_shortcut(shortcut.clone(), now()).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    match result {
+                        Ok(()) => {
+                            if let Ok(mut state) = state.lock() {
+                                *state = shortcut.clone();
+                            }
+                            set_palette_shortcut_fields(&window, &shortcut);
+                            window.set_status_message("Command palette shortcut saved.".into());
+                        }
+                        Err(error) => {
+                            error!(%error, "save palette shortcut");
+                            window.set_status_message(
+                                format!("Could not save shortcut: {error}").into(),
+                            );
+                        }
+                    }
+                }
+            });
+        });
+    });
+    window.set_palette_commands(palette_command_rows(""));
+    let palette_window = window.as_weak();
+    window.on_palette_query_changed(move |query| {
+        if let Some(window) = palette_window.upgrade() {
+            window.set_palette_commands(palette_command_rows(&query));
+        }
+    });
     #[cfg(windows)]
     let (cookie_support_enabled, cookie_support_status) =
         cookie_login::cookie_webview_runtime_status();
@@ -1381,6 +1445,8 @@ pub fn run() -> Result<()> {
         download_speed_limit_label(scheduled_limits.bytes_per_second()).into(),
     );
     window.set_disk_min_free_gib(disk_policy.min_free_gib().to_string().into());
+    let storage_profiles = runtime.block_on(store.load_storage_profiles())?;
+    window.set_storage_profiles_json(serde_json::to_string_pretty(&storage_profiles)?.into());
     window.set_subtitle_languages(subtitle_languages.into());
     window.set_subtitle_format(subtitle_format.as_database_value().into());
     window.set_include_auto_subtitles(include_auto_subtitles);
@@ -1531,6 +1597,9 @@ pub fn run() -> Result<()> {
     window.set_clipboard_history_enabled(clipboard_history_enabled);
     let intent_rules = runtime.block_on(store.load_download_intent_rules())?;
     window.set_intent_rules_json(serde_json::to_string_pretty(&intent_rules)?.into());
+    let queue_rules = runtime.block_on(store.load_queue_rules())?;
+    window.set_queue_rules_json(serde_json::to_string_pretty(&queue_rules)?.into());
+    window.set_apply_queue_rules(runtime.block_on(store.queue_rules_enabled())?);
     let event_popup = popup.as_weak();
     let event_popup_generation = clipboard_popup_generation.clone();
     let event_popup_work_area = clipboard_popup_work_area.clone();
@@ -3979,6 +4048,7 @@ pub fn run() -> Result<()> {
         let handle = queue_subscription_handle.clone();
         let dispatch_gate = queue_subscription_dispatch_gate.clone();
         let shutdown = queue_subscription_shutdown.clone();
+        let override_destination = queue_subscription_window.upgrade().is_some_and(|window| window.get_override_queue_rule_destination());
         handle.spawn(async move {
             let named = match subscription_named_preset(&store, &subscription).await {
                 Ok(named) => named,
@@ -4044,7 +4114,7 @@ pub fn run() -> Result<()> {
                 }
             };
             let group_id = Uuid::new_v4().to_string();
-            let items = selected_entries
+            let mut items = selected_entries
                 .into_iter()
                 .map(|entry| {
                     let mut record = DownloadRecord::queued(
@@ -4087,6 +4157,12 @@ pub fn run() -> Result<()> {
                     PlaylistSubscriptionQueueItem { media_key: entry.media_key, record }
                 })
                 .collect::<Vec<_>>();
+            let mut records: Vec<_> = items.iter().map(|item| item.record.clone()).collect();
+            if let Err(error) = playlist_queue_rules::apply(&store, &mut records, organize_media_folders, group_downloads_by_site, subscription.download_preset_name.is_some() || override_destination).await {
+                let _ = events.send(UiEvent::Status(format!("Could not apply playlist queue rules: {error}")));
+                return;
+            }
+            for (item, record) in items.iter_mut().zip(records) { item.record = record; }
             let _dispatch_guard = dispatch_gate.lock().await;
             if shutdown.load(Ordering::Acquire) {
                 let _ = events.send(UiEvent::Status(
@@ -4195,7 +4271,7 @@ pub fn run() -> Result<()> {
             (selected_exact_format, format_choice_mode, format_choice_source_url),
             selected_quality,
             selected_video_quality,
-            (selected_speed_limit, selected_directory, organize_media_folders, group_downloads_by_site),
+            (selected_speed_limit, selected_directory, organize_media_folders, group_downloads_by_site, explicit_destination),
             (schedule_enabled, schedule_local_time, schedule_repeat_label),
         ) = {
             let Some(window) = enqueue_window.upgrade() else {
@@ -4223,6 +4299,7 @@ pub fn run() -> Result<()> {
                     window.get_download_directory().to_string(),
                     window.get_organize_media_folders(),
                     window.get_group_downloads_by_site(),
+                    window.get_override_queue_rule_destination(),
                 ),
                 (
                     window.get_schedule_download(),
@@ -4387,7 +4464,7 @@ pub fn run() -> Result<()> {
                     return;
                 }
             }
-            match inspector.inspect(&inspection_url).await {
+            let estimated_bytes = match inspector.inspect(&inspection_url).await {
                 Ok(metadata) if metadata.is_playlist => {
                     let playlist_message = if record.range_start_seconds.is_some() || record.range_end_seconds.is_some() {
                         "This URL contains a playlist. Clear the time range to queue playlist entries, or use an individual media URL."
@@ -4445,6 +4522,7 @@ pub fn run() -> Result<()> {
                     record.media_id = (!metadata.id.trim().is_empty()).then_some(metadata.id.clone());
                     record.title = metadata.title;
                     record.source = metadata.source;
+                    metadata.estimated_size_bytes
                 }
                 Err(error) => {
                     error!(%error, "inspect media link before queueing");
@@ -4453,12 +4531,28 @@ pub fn run() -> Result<()> {
                     )));
                     return;
                 }
-            }
+            };
 
+            let mut rule_destination = None;
+            match store.queue_rules_enabled().await {
+                Ok(true) => {
+                    let rules = match store.load_queue_rules().await {
+                        Ok(rules) => rules,
+                        Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not load queue rules: {error}"))); return; }
+                    };
+                    match queue_rules::apply(&rules, &mut record, Some(false), estimated_bytes, explicit_destination) {
+                        Ok(destination) => rule_destination = destination,
+                        Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not apply queue rules: {error}"))); return; }
+                    }
+                }
+                Ok(false) => {}
+                Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not read queue automation settings: {error}"))); return; }
+            }
+            let selected_directory = rule_destination.unwrap_or_else(|| PathBuf::from(selected_directory));
             let url_for_directory = record.url.clone();
             let mode_for_directory = record.download_mode;
             let destination = match tokio::task::spawn_blocking(move || {
-                let root = validate_download_directory(Path::new(&selected_directory))?;
+                let root = validate_download_directory(&selected_directory)?;
                 let directory = organized_download_directory(
                     &root,
                     mode_for_directory,
@@ -4510,7 +4604,7 @@ pub fn run() -> Result<()> {
                 let _ = events.send(UiEvent::Status(format!("Could not save queue item: {error}")));
                 return;
             }
-            let schedule_status = scheduled_at.map_or_else(
+            let schedule_status = record.scheduled_at.map_or_else(
                 || "Added to the download queue.".to_owned(),
                 |timestamp| {
                     let mut message = format!(
@@ -4542,6 +4636,125 @@ pub fn run() -> Result<()> {
     let batch_presets = current_download_presets.clone();
     let batch_in_progress = Arc::new(AtomicBool::new(false));
     let batch_in_progress_handler = batch_in_progress.clone();
+    let batch_preview_state = Arc::new(Mutex::new(batch_preview::Preview::default()));
+    let batch_preview_generation = Arc::new(AtomicU64::new(0));
+    let reset_preview = batch_preview_state.clone();
+    let reset_generation = batch_preview_generation.clone();
+    let reset_window = batch_window.clone();
+    window.on_batch_preview_input_changed(move || {
+        reset_generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut preview) = reset_preview.lock() {
+            *preview = Default::default();
+        }
+        if let Some(window) = reset_window.upgrade() {
+            window.set_batch_preview_busy(false);
+            window.set_batch_preview_summary(SharedString::default());
+            window.set_batch_preview_rows(ModelRc::new(VecModel::from(Vec::new())));
+            window.set_batch_preview_selected_count(0);
+        }
+    });
+    let preview_state = batch_preview_state.clone();
+    let preview_generation = batch_preview_generation.clone();
+    let preview_window = batch_window.clone();
+    let preview_engine = batch_engine.clone();
+    let preview_handle = batch_handle.clone();
+    let preview_events = batch_events.clone();
+    let preview_shutdown = batch_shutdown.clone();
+    window.on_batch_preview_requested(move |input| {
+        let parsed = match parse_batch_urls(&input) {
+            Ok(parsed) => parsed,
+            Err(message) => {
+                let _ = preview_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        let generation = preview_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(window) = preview_window.upgrade() {
+            window.set_batch_preview_busy(true);
+            window.set_batch_preview_summary("Inspecting links with yt-dlp...".into());
+            window.set_batch_preview_filter(SharedString::default());
+            window.set_batch_preview_rows(ModelRc::new(VecModel::from(Vec::new())));
+            window.set_batch_preview_selected_count(0);
+        }
+        let state = preview_state.clone();
+        let generation_state = preview_generation.clone();
+        let weak = preview_window.clone();
+        let engine = preview_engine.clone();
+        let shutdown = preview_shutdown.clone();
+        preview_handle.spawn(async move {
+            let preview = batch_preview::inspect(engine, parsed, shutdown).await;
+            let _ = slint::invoke_from_event_loop(move || {
+                if generation_state.load(Ordering::Acquire) != generation {
+                    return;
+                }
+                if let Ok(mut current) = state.lock() {
+                    *current = preview;
+                    if let Some(window) = weak.upgrade() {
+                        window.set_batch_preview_busy(false);
+                        current.publish(&window);
+                    }
+                }
+            });
+        });
+    });
+    let toggle_preview = batch_preview_state.clone();
+    let toggle_window = batch_window.clone();
+    window.on_batch_preview_toggle(move |index| {
+        let Ok(index) = usize::try_from(index) else {
+            return;
+        };
+        let Ok(mut preview) = toggle_preview.lock() else {
+            return;
+        };
+        if let Some(item) = preview.items.get_mut(index)
+            && item.metadata.is_some()
+            && item.issue.is_none()
+        {
+            item.selected = !item.selected;
+        }
+        if let Some(window) = toggle_window.upgrade() {
+            preview.publish(&window);
+        }
+    });
+    let select_preview = batch_preview_state.clone();
+    let select_window = batch_window.clone();
+    window.on_batch_preview_select(move |selected| {
+        let Ok(mut preview) = select_preview.lock() else {
+            return;
+        };
+        let visible: Vec<bool> = preview.items.iter().map(|item| preview.visible(item)).collect();
+        for (item, visible) in preview.items.iter_mut().zip(visible) {
+            if visible && item.metadata.is_some() && item.issue.is_none() {
+                item.selected = selected;
+            }
+        }
+        if let Some(window) = select_window.upgrade() {
+            preview.publish(&window);
+        }
+    });
+    let filter_preview = batch_preview_state.clone();
+    let filter_window = batch_window.clone();
+    window.on_batch_preview_filter_changed(move |filter| {
+        let Ok(mut preview) = filter_preview.lock() else {
+            return;
+        };
+        preview.filter = filter.to_string();
+        if let Some(window) = filter_window.upgrade() {
+            preview.publish(&window);
+        }
+    });
+    let queue_preview = batch_preview_state.clone();
+    let queue_preview_window = batch_window.clone();
+    window.on_batch_preview_queue(move || {
+        let urls =
+            queue_preview.lock().ok().map(|preview| preview.selected_urls()).unwrap_or_default();
+        if !urls.is_empty()
+            && let Some(window) = queue_preview_window.upgrade()
+        {
+            window.invoke_enqueue_batch_requested(urls.join("\n").into());
+        }
+    });
+    let batch_cached_preview = batch_preview_state.clone();
     window.on_enqueue_batch_requested(move |submitted_urls| {
         if !time_range_is_applied(&batch_window, &batch_presets) {
             let _ = batch_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
@@ -4577,6 +4790,7 @@ pub fn run() -> Result<()> {
             selected_directory,
             organize_media_folders,
             group_downloads_by_site,
+            explicit_destination,
             schedule_enabled,
             schedule_local_time,
             schedule_repeat_label,
@@ -4597,6 +4811,7 @@ pub fn run() -> Result<()> {
                 window.get_download_directory().to_string(),
                 window.get_organize_media_folders(),
                 window.get_group_downloads_by_site(),
+                window.get_override_queue_rule_destination(),
                 window.get_schedule_download(),
                 window.get_schedule_local_time().to_string(),
                 window.get_schedule_repeat().to_string(),
@@ -4703,8 +4918,17 @@ pub fn run() -> Result<()> {
         let queue_wake = batch_wake.clone();
         let dispatch_gate = batch_dispatch_gate.clone();
         let shutdown = batch_shutdown.clone();
+        let cached_preview = batch_cached_preview.clone();
         batch_handle.spawn(async move {
             let _batch_guard = batch_guard;
+            let rules = match store.queue_rules_enabled().await {
+                Ok(true) => match store.load_queue_rules().await {
+                    Ok(rules) => rules,
+                    Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not load queue rules: {error}"))); return; }
+                },
+                Ok(false) => Vec::new(),
+                Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not read queue rules: {error}"))); return; }
+            };
             let destination = match tokio::task::spawn_blocking(move || {
                 validate_download_directory(Path::new(&selected_directory))
             })
@@ -4752,7 +4976,12 @@ pub fn run() -> Result<()> {
                     index + 1,
                     inspection_count
                 )));
-                match engine.inspect(&item.url).await {
+                let cached = cached_preview.lock().ok().and_then(|preview| preview.cached(&item.url));
+                let inspected = match cached {
+                    Some(metadata) => Ok(metadata),
+                    None => engine.inspect(&item.url).await,
+                };
+                match inspected {
                     Ok(metadata) if metadata.is_playlist => {
                         issues.push(format!(
                             "line {}: playlist links need entry review; add them separately",
@@ -4777,6 +5006,7 @@ pub fn run() -> Result<()> {
                                 continue;
                             }
                         }
+                        let estimated_bytes = metadata.estimated_size_bytes;
                         let mut record = queued_batch_record(
                             item.url,
                             metadata.title,
@@ -4785,6 +5015,25 @@ pub fn run() -> Result<()> {
                             &settings,
                         );
                         record.media_id = (!metadata.id.trim().is_empty()).then_some(metadata.id);
+                        match queue_rules::apply(&rules, &mut record, Some(false), estimated_bytes, explicit_destination) {
+                            Ok(Some(root)) => {
+                                let snapshot = record.clone();
+                                match tokio::task::spawn_blocking(move || queue_rules::destination(
+                                    &root, &snapshot, organize_media_folders, group_downloads_by_site,
+                                )).await {
+                                    Ok(Ok(path)) => record.download_directory = path.to_string_lossy().into_owned(),
+                                    error => {
+                                        issues.push(format!("line {}: queue rule destination unavailable ({error:?})", item.line_number));
+                                        continue;
+                                    }
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                issues.push(format!("line {}: queue rule could not be applied ({error})", item.line_number));
+                                continue;
+                            }
+                        }
                         records.push(record);
                     }
                     Err(error) => {
@@ -5195,6 +5444,7 @@ pub fn run() -> Result<()> {
         let queue_wake = selected_queue_wake.clone();
         let dispatch_gate = selected_dispatch_gate.clone();
         let shutdown = selected_shutdown_started.clone();
+        let override_destination = selected_queue_window.upgrade().is_some_and(|window| window.get_override_queue_rule_destination());
         selected_queue_handle.spawn(async move {
             let playlist_url_for_directory = selection.source_url.clone();
             let destination = match tokio::task::spawn_blocking(move || {
@@ -5267,6 +5517,10 @@ pub fn run() -> Result<()> {
                 }
                 record.download_directory = destination.clone();
                 records.push(record);
+            }
+            if let Err(error) = playlist_queue_rules::apply(&store, &mut records, organize_media_folders, group_downloads_by_site, override_destination).await {
+                let _ = events.send(UiEvent::Status(format!("Could not apply playlist queue rules: {error}")));
+                return;
             }
             let _dispatch_guard = dispatch_gate.lock().await;
             if shutdown.load(Ordering::Acquire) {
@@ -5689,6 +5943,41 @@ pub fn run() -> Result<()> {
             window.invoke_enqueue_batch_requested(urls.join("\n").into());
         }
     });
+    let queue_rules_store = store.clone();
+    let queue_rules_events = events_tx.clone();
+    let queue_rules_handle = handle.clone();
+    window.on_queue_rules_save_requested(move |json, enabled| {
+        let rules = match serde_json::from_str::<Vec<crate::queue_rules::QueueRule>>(&json) {
+            Ok(rules) => rules,
+            Err(error) => {
+                let _ = queue_rules_events
+                    .send(UiEvent::Status(format!("Invalid queue rules JSON: {error}")));
+                return;
+            }
+        };
+        if let Err(error) = crate::queue_rules::validate_rules(&rules) {
+            let _ = queue_rules_events.send(UiEvent::Status(error));
+            return;
+        }
+        let store = queue_rules_store.clone();
+        let events = queue_rules_events.clone();
+        queue_rules_handle.spawn(async move {
+            let result = async {
+                let timestamp = now();
+                store.set_queue_rules(rules, timestamp).await?;
+                store.set_queue_rules_enabled(enabled, timestamp).await
+            }
+            .await;
+            let message = match result {
+                Ok(()) => "Queue automation settings saved.".to_owned(),
+                Err(error) => {
+                    error!(%error, "save queue rules");
+                    format!("Could not save queue rules: {error}")
+                }
+            };
+            let _ = events.send(UiEvent::Status(message));
+        });
+    });
     let intent_store = store.clone();
     let intent_events = events_tx.clone();
     let intent_handle = handle.clone();
@@ -5967,6 +6256,37 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let storage_store = store.clone();
+    let storage_events = events_tx.clone();
+    let storage_handle = handle.clone();
+    let storage_wake = queue_wake.clone();
+    window.on_storage_profiles_save_requested(move |json| {
+        let profiles =
+            match serde_json::from_str::<Vec<crate::storage_profiles::StorageProfile>>(&json) {
+                Ok(profiles) => profiles,
+                Err(error) => {
+                    let _ = storage_events
+                        .send(UiEvent::Status(format!("Invalid storage profiles JSON: {error}")));
+                    return;
+                }
+            };
+        let store = storage_store.clone();
+        let events = storage_events.clone();
+        let wake = storage_wake.clone();
+        storage_handle.spawn(async move {
+            match store.set_storage_profiles(profiles, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Storage profiles saved.".to_owned()));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save storage profiles");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save storage profiles: {error}")));
+                }
+            }
+        });
+    });
     let disk_policy_store = store.clone();
     let disk_policy_events = events_tx.clone();
     let disk_policy_wake = queue_wake.clone();
@@ -8584,6 +8904,14 @@ async fn run_queue_dispatcher(
                 None
             }
         };
+        let storage_profiles = match store.load_storage_profiles().await {
+            Ok(profiles) => Some(profiles),
+            Err(error) => {
+                error!(%error, "read storage profiles; delaying dispatch");
+                retry_after_error = true;
+                None
+            }
+        };
         let mut policy_blocked = false;
         let network_policy = match store.load_network_policy().await {
             Ok(policy) => Some(policy),
@@ -8758,6 +9086,9 @@ async fn run_queue_dispatcher(
                 }
             }
         }
+        let mut storage_excluded = HashSet::<String>::new();
+        let mut storage_checks = HashMap::new();
+        let mut disk_checks = HashMap::new();
         loop {
             if shutdown_started.load(Ordering::Acquire) {
                 break;
@@ -8766,6 +9097,7 @@ async fn run_queue_dispatcher(
                 break;
             }
             if disk_policy.is_none()
+                || storage_profiles.is_none()
                 || network_policy.is_none()
                 || network_blocked
                 || battery_blocked
@@ -8810,12 +9142,15 @@ async fn run_queue_dispatcher(
                 }
             };
             let active_host_snapshot = active_host_counts_snapshot(&active_host_counts);
-            let _dispatch_guard = update_dispatch_gate.lock().await;
             if shutdown_started.load(Ordering::Acquire) {
                 break;
             }
             let pending = match store
-                .next_queued_download_with_host_limit(active_host_snapshot.clone(), per_host_limit)
+                .next_queued_download_excluding(
+                    active_host_snapshot.clone(),
+                    per_host_limit,
+                    storage_excluded.clone(),
+                )
                 .await
             {
                 Ok(Some(pending)) => pending,
@@ -8826,18 +9161,59 @@ async fn run_queue_dispatcher(
                     break;
                 }
             };
+            if let Some(profiles) = storage_profiles.as_ref() {
+                let first_check = !storage_checks.contains_key(&pending.download_directory);
+                let check = if let Some(check) = storage_checks.get(&pending.download_directory) {
+                    check
+                } else {
+                    let check =
+                        storage_profile_gate(profiles, &pending).await.map_err(|e| e.to_string());
+                    storage_checks.entry(pending.download_directory.clone()).or_insert(check)
+                };
+                match check {
+                    Ok(None) => {}
+                    Ok(Some((true, message))) => {
+                        if first_check {
+                            let _ = events.send(UiEvent::Status(message.clone()));
+                        }
+                        policy_blocked = true;
+                        storage_excluded.insert(pending.id.clone());
+                        continue;
+                    }
+                    Ok(Some((false, _))) => {}
+                    Err(error) => {
+                        error!(%error, "check storage profile; delaying dispatch");
+                        retry_after_error = true;
+                        break;
+                    }
+                }
+            }
             if let Some(policy) = disk_policy
                 && policy.min_free_gib() > 0
             {
                 let destination = PathBuf::from(&pending.download_directory);
-                match policy.check_async(destination).await {
+                let first_check = !disk_checks.contains_key(&destination);
+                let check = if let Some(check) = disk_checks.get(&destination) {
+                    check
+                } else {
+                    let check = policy.check_async(destination.clone()).await;
+                    disk_checks.entry(destination).or_insert(check)
+                };
+                match check {
                     Ok(()) => {}
                     Err(message) => {
-                        let _ = events.send(UiEvent::Status(message));
+                        if first_check {
+                            let _ = events.send(UiEvent::Status(message.clone()));
+                        }
                         policy_blocked = true;
-                        break;
+                        storage_excluded.insert(pending.id.clone());
+                        continue;
                     }
                 }
+            }
+            let _dispatch_guard = update_dispatch_gate.lock().await;
+            if shutdown_started.load(Ordering::Acquire) {
+                break;
             }
             let (signal_sender, signal_receiver) = watch::channel(JobSignal::Continue);
             let signal_sender = Arc::new(signal_sender);
@@ -8863,10 +9239,11 @@ async fn run_queue_dispatcher(
                 break;
             }
             let active = match store
-                .claim_queued_download_if_host_eligible(
+                .claim_queued_download_excluding(
                     &pending.id,
                     active_host_snapshot,
                     per_host_limit,
+                    storage_excluded.clone(),
                     now(),
                 )
                 .await
@@ -9119,6 +9496,34 @@ async fn drain_workers_during_shutdown(
     }
 }
 
+async fn storage_profile_gate(
+    profiles: &[crate::storage_profiles::StorageProfile],
+    record: &DownloadRecord,
+) -> Result<Option<(bool, String)>> {
+    use crate::storage_profiles::{
+        DisconnectedAction, StorageDecision, check_destination, match_profile,
+    };
+    let destination = PathBuf::from(&record.download_directory);
+    let Some(profile) = match_profile(profiles, &destination).map_err(anyhow::Error::msg)? else {
+        return Ok(None);
+    };
+    let decision = check_destination(profile, destination).await.map_err(anyhow::Error::msg)?;
+    Ok(match decision {
+        StorageDecision::Available { .. } => None,
+        StorageDecision::LowSpace { available_bytes, required_bytes } => Some((
+            true,
+            format!(
+                "Storage profile ‘{}’ requires {required_bytes} free bytes; {available_bytes} are available. Waiting in queue.",
+                profile.name
+            ),
+        )),
+        StorageDecision::Unavailable { action, reason } => Some((
+            action == DisconnectedAction::Hold,
+            format!("Storage profile ‘{}’ is unavailable: {reason}", profile.name),
+        )),
+    })
+}
+
 async fn run_download_job(
     mut active: DownloadRecord,
     store: Store,
@@ -9129,7 +9534,44 @@ async fn run_download_job(
 ) -> bool {
     let _ = events.send(UiEvent::Refresh);
 
+    let storage_gate = async {
+        let profiles = store.load_storage_profiles().await?;
+        storage_profile_gate(&profiles, &active).await
+    }
+    .await;
+    let storage_error = match storage_gate {
+        Ok(None) => None,
+        Ok(Some(decision)) => Some(decision),
+        Err(error) => Some((true, format!("Could not check storage profile: {error}"))),
+    };
+    if let Some((hold, message)) = storage_error {
+        active.updated_at = now();
+        if hold {
+            match store.pause_for_storage_error(active.clone(), message.clone()).await {
+                Ok(true) => {
+                    let _ = events.send(UiEvent::Refresh);
+                    let _ = events.send(UiEvent::Status(message));
+                    return false;
+                }
+                Ok(false) => {
+                    finish_requested_stop(active, store, events).await;
+                    return false;
+                }
+                Err(error) => error!(%error, "persist storage profile pause"),
+            }
+        }
+        active.status = "Failed".to_owned();
+        active.error = Some(message.clone());
+        if let Err(error) = finish_failed_job(active.clone(), &store).await {
+            error!(%error, "persist storage profile failure");
+        }
+        let _ = events.send(UiEvent::Refresh);
+        let _ = events.send(UiEvent::Status(message));
+        return false;
+    }
+
     let mut quality_plan = None;
+    let mut expected_duration = None;
     match engine
         .inspect_with_playlist_index_cancellable(
             &active.url,
@@ -9179,6 +9621,12 @@ async fn run_download_job(
                 let _ = events.send(UiEvent::Status(message));
                 return false;
             }
+            if active.range_start_seconds.is_none()
+                && active.range_end_seconds.is_none()
+                && !active.split_chapters
+            {
+                expected_duration = metadata.duration_seconds;
+            }
             active.media_id = (!metadata.id.trim().is_empty()).then_some(metadata.id);
             active.title = metadata.title;
             active.source = metadata.source;
@@ -9214,14 +9662,9 @@ async fn run_download_job(
                 DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
             );
             let estimate = if media { metadata.estimated_size_bytes } else { None };
-            let space_check = tokio::task::spawn_blocking(move || {
-                let available = crate::disk_space::available_bytes(&destination).map_err(|error| {
-                    format!("The save folder is unavailable. Reconnect the drive or select an available folder, then retry. {error}")
-                })?;
-                crate::disk_space::check_available_space(available, estimate, media)
-            })
-            .await
-            .unwrap_or_else(|error| Err(format!("Could not check destination space: {error}")));
+            let space_check = crate::storage_profiles::probe_available(destination).await
+                .map_err(|error| format!("The save folder is unavailable. Reconnect the drive or select an available folder, then retry. {error}"))
+                .and_then(|available| crate::disk_space::check_available_space(available, estimate, media));
             if let Err(message) = space_check {
                 if crate::smart_retry::classify(&message)
                     == crate::smart_retry::FailureKind::DiskFull
@@ -9330,6 +9773,13 @@ async fn run_download_job(
     let progress_task = tokio::spawn(async move {
         let mut last_persist = tokio::time::Instant::now() - Duration::from_secs(5);
         while let Some(progress) = progress_rx.recv().await {
+            if let Some(stage) =
+                progress.status.as_deref().and_then(|s| s.strip_prefix("postprocess:"))
+            {
+                progress_record.status = "Post-processing".to_owned();
+                let _ = progress_events.send(UiEvent::Status(stage.to_owned()));
+                continue;
+            }
             if let Some(phase) = progress.status.as_deref() {
                 progress_record.status = match phase {
                     "downloading" => "Downloading".to_owned(),
@@ -9452,6 +9902,67 @@ async fn run_download_job(
                 warn!(job_id = %active.id, %warning, "download artwork warning");
                 let _ = events.send(UiEvent::Status(warning.to_owned()));
             }
+            let paths: Vec<&str> = if result.chapter_paths.is_empty() {
+                result.output_path.iter().map(String::as_str).collect()
+            } else {
+                result.chapter_paths.iter().map(String::as_str).collect()
+            };
+            let expected = crate::download_integrity::ExpectedMedia {
+                require_video: matches!(
+                    final_record.download_mode,
+                    DownloadMode::Video | DownloadMode::VideoOnly
+                ),
+                require_audio: matches!(
+                    final_record.download_mode,
+                    DownloadMode::Video | DownloadMode::AudioOnly
+                ),
+                duration_seconds: expected_duration.filter(|_| {
+                    paths.len() == 1
+                        && matches!(
+                            final_record.download_mode,
+                            DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                        )
+                }),
+                ..Default::default()
+            };
+            let probe = matches!(
+                final_record.download_mode,
+                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+            )
+            .then_some(engine.ffprobe_path());
+            let mut verification = Vec::new();
+            if paths.is_empty() {
+                verification.push("Verification failed: no output path was reported.".to_owned());
+            }
+            for path in paths {
+                match crate::download_integrity::verify_output(Path::new(path), expected, probe)
+                    .await
+                {
+                    Ok(report) => {
+                        let label = match report.status {
+                            crate::download_integrity::IntegrityStatus::Passed => "Passed",
+                            crate::download_integrity::IntegrityStatus::Failed => "Failed",
+                            crate::download_integrity::IntegrityStatus::Inconclusive => {
+                                "Inconclusive"
+                            }
+                        };
+                        let detail = if report.issues.is_empty() {
+                            report.notes.join(" ")
+                        } else {
+                            report.issues.join(" ")
+                        };
+                        verification.push(if detail.is_empty() {
+                            format!("{label} ({} bytes)", report.bytes)
+                        } else {
+                            format!("{label}: {detail}")
+                        });
+                    }
+                    Err(error) => verification.push(format!("Verification failed: {error}")),
+                }
+            }
+            let summary = verification.join(" | ");
+            info!(job_id = %active.id, verification = %summary, "local output verification");
+            final_record.verification_summary = Some(summary);
             final_record.status = "Completed".to_owned();
             final_record.progress = 100.0;
             final_record.output_path = result.output_path;
@@ -9468,7 +9979,17 @@ async fn run_download_job(
             } else {
                 "Download complete."
             };
-            (true, false, false, message.to_owned())
+            let mut message = message.to_owned();
+            if final_record.verification_summary.as_deref().is_some_and(|summary| {
+                summary.contains("Failed:")
+                    || summary.contains("Inconclusive:")
+                    || summary.contains("Verification failed:")
+            }) {
+                message.push_str(
+                    " Verification needs attention. The output was kept; see the item details.",
+                );
+            }
+            (true, false, false, message)
         }
         Ok(EngineOutcome::Paused) => {
             final_record.status = "Paused".to_owned();
@@ -10176,7 +10697,9 @@ fn row_view_with_queue_position(
     group_action: &str,
     group_id: &str,
 ) -> DownloadRowData {
-    let details = if record.status == "Paused" && record.scheduled_at.is_some() {
+    let details = if record.status == "Completed" && record.verification_summary.is_some() {
+        format!("Verification · {}", record.verification_summary.as_deref().unwrap_or_default())
+    } else if record.status == "Paused" && record.scheduled_at.is_some() {
         let scheduled = record.scheduled_at.map(format_local_schedule).unwrap_or_default();
         format!(
             "Paused · planned for {scheduled} local time; resume manually{}",
@@ -10556,6 +11079,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.video_fallback_policy = completed.video_fallback_policy;
     next.selected_format_id = completed.selected_format_id.clone();
     next.download_speed_limit_bytes_per_second = completed.download_speed_limit_bytes_per_second;
+    next.queue_rule_host_limit = completed.queue_rule_host_limit;
     next.filename_template = completed.filename_template.clone();
     next.collision_policy = completed.collision_policy;
     next.video_codec = completed.video_codec;
@@ -10573,6 +11097,28 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.scheduled_at = Some(next_at);
     next.schedule_repeat_interval_seconds = Some(interval_seconds);
     Ok(Some(next))
+}
+
+fn set_palette_shortcut_fields(
+    window: &MainWindow,
+    shortcut: &crate::command_palette::PaletteShortcut,
+) {
+    window.set_palette_shortcut_control(shortcut.control);
+    window.set_palette_shortcut_alt(shortcut.alt);
+    window.set_palette_shortcut_shift(shortcut.shift);
+    window.set_palette_shortcut_key(shortcut.key.to_string().into());
+}
+
+fn palette_command_rows(query: &str) -> ModelRc<crate::PaletteCommand> {
+    let rows = crate::command_palette::search(query)
+        .into_iter()
+        .map(|command| crate::PaletteCommand {
+            id: command.id.into(),
+            title: command.title.into(),
+            description: command.description.into(),
+        })
+        .collect::<Vec<_>>();
+    ModelRc::new(VecModel::from(rows))
 }
 
 fn now() -> i64 {

@@ -1207,6 +1207,56 @@ async fn worker_claim_wins_over_cancel_and_returns_the_claimed_record() {
 }
 
 #[tokio::test]
+async fn host_rule_caps_survive_reload_and_are_enforced_at_claim() {
+    let directory =
+        std::env::temp_dir().join(format!("yt-save-host-rule-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite3")).unwrap();
+    let mut first = DownloadRecord::queued("first".into(), "https://example.test/a".into(), 1);
+    first.queue_rule_host_limit = Some(1);
+    let second = DownloadRecord::queued("second".into(), "https://example.test/b".into(), 2);
+    let third = DownloadRecord::queued("third".into(), "https://other.test/c".into(), 3);
+    store.save_downloads(vec![first, second, third]).await.unwrap();
+    assert_eq!(
+        store
+            .list_downloads()
+            .await
+            .unwrap()
+            .iter()
+            .find(|r| r.id == "first")
+            .unwrap()
+            .queue_rule_host_limit,
+        Some(1)
+    );
+    let claimed = store
+        .claim_queued_download_if_host_eligible("first", HashMap::new(), 3, 4)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.queue_rule_host_limit, Some(1));
+    // Even a stale worker-count snapshot must not bypass an already claimed job's cap.
+    assert_eq!(
+        store.next_queued_download_with_host_limit(HashMap::new(), 3).await.unwrap().unwrap().id,
+        "third"
+    );
+    assert!(
+        store
+            .claim_queued_download_if_host_eligible("second", HashMap::new(), 3, 5)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .claim_queued_download_if_host_eligible("third", HashMap::new(), 3, 6)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn cancel_and_claim_are_noops_for_missing_or_nonqueued_records() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let store = Store::open(temp_dir.join("state.sqlite3")).unwrap();
@@ -1221,4 +1271,53 @@ async fn cancel_and_claim_are_noops_for_missing_or_nonqueued_records() {
     assert!(store.claim_queued_download_if_next("completed", 21).await.unwrap().is_none());
     assert_eq!(store.list_downloads().await.unwrap()[0].status, "Completed");
     std::fs::remove_dir_all(temp_dir).unwrap();
+}
+#[tokio::test]
+async fn excluded_queue_jobs_do_not_block_other_host_eligible_claims() {
+    let directory =
+        std::env::temp_dir().join(format!("yt-save-exclusions-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite")).unwrap();
+    let first = DownloadRecord::queued("first".into(), "https://example.com/1".into(), 1);
+    let second = DownloadRecord::queued("second".into(), "https://other.example/2".into(), 2);
+    let third = DownloadRecord::queued("third".into(), "https://example.com/3".into(), 3);
+    store.save_downloads(vec![first, second, third]).await.unwrap();
+    let excluded = std::collections::HashSet::from(["first".to_owned()]);
+    let hosts = std::collections::HashMap::new();
+    assert_eq!(
+        store
+            .next_queued_download_excluding(hosts.clone(), 1, excluded.clone())
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "second"
+    );
+    assert!(
+        store
+            .claim_queued_download_excluding("third", hosts.clone(), 1, excluded.clone(), 4)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .claim_queued_download_excluding("second", hosts.clone(), 1, excluded.clone(), 5)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "second"
+    );
+    // Removing the exclusion restores the original priority order.
+    assert_eq!(
+        store
+            .next_queued_download_excluding(hosts, 1, Default::default())
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        "first"
+    );
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
 }

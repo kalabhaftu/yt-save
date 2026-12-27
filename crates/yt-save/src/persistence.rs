@@ -25,6 +25,7 @@ mod bandwidth_profile;
 mod battery_policy;
 mod clipboard_history;
 mod clipboard_quiet_hours;
+mod command_palette;
 mod disk_policy;
 mod download_intent;
 mod download_sessions;
@@ -34,10 +35,12 @@ mod media_archive;
 mod network_policy;
 mod playlist_snapshots;
 mod portable_config;
+mod queue_rules;
 mod queue_window;
 mod quiet_policy;
 mod scheduled_limits;
 mod settings;
+mod storage_profiles;
 mod subscription_dashboard;
 mod subscriptions;
 mod subtitle_preferences;
@@ -215,6 +218,7 @@ impl Store {
                     download_directory TEXT NOT NULL DEFAULT '',
                     queue_rank INTEGER NOT NULL DEFAULT 0,
                     priority INTEGER NOT NULL DEFAULT 0,
+                    queue_rule_host_limit INTEGER,
                     retry_attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at INTEGER,
                     subtitle_languages TEXT NOT NULL DEFAULT 'en',
@@ -239,7 +243,8 @@ impl Store {
                     embed_thumbnail INTEGER NOT NULL DEFAULT 0 CHECK (embed_thumbnail IN (0, 1)),
                     split_chapters INTEGER NOT NULL DEFAULT 0 CHECK (split_chapters IN (0, 1)),
                     embed_subtitles INTEGER NOT NULL DEFAULT 0 CHECK (embed_subtitles IN (0, 1)),
-                    chapter_paths TEXT NOT NULL DEFAULT '[]'
+                    chapter_paths TEXT NOT NULL DEFAULT '[]',
+                    verification_summary TEXT
                  );
                  CREATE TABLE IF NOT EXISTS media_archive (
                     media_identity TEXT NOT NULL,
@@ -408,7 +413,9 @@ impl Store {
                 ("embed_thumbnail", "INTEGER NOT NULL DEFAULT 0"),
                 ("split_chapters", "INTEGER NOT NULL DEFAULT 0"),
                 ("chapter_paths", "TEXT NOT NULL DEFAULT '[]'"),
+                ("verification_summary", "TEXT"),
                 ("embed_subtitles", "INTEGER NOT NULL DEFAULT 0"),
+                ("queue_rule_host_limit", "INTEGER"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -477,6 +484,12 @@ impl Store {
 }
 
 fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Result<()> {
+    anyhow::ensure!(
+        record
+            .queue_rule_host_limit
+            .is_none_or(|limit| (1..=MAX_CONCURRENT_PER_HOST).contains(&limit)),
+        "invalid queue rule host limit"
+    );
     crate::model::validate_time_range(record.range_start_seconds, record.range_end_seconds)
         .map_err(anyhow::Error::msg)?;
     anyhow::ensure!(
@@ -500,7 +513,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
+            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -513,7 +526,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
             :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
-            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy, :embed_thumbnail
+            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy, :embed_thumbnail, :queue_rule_host_limit, :verification_summary
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -544,7 +557,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
             video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
             range_end_seconds=excluded.range_end_seconds, embed_metadata=excluded.embed_metadata,
-            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy, embed_thumbnail=excluded.embed_thumbnail",
+            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy, embed_thumbnail=excluded.embed_thumbnail, queue_rule_host_limit=excluded.queue_rule_host_limit, verification_summary=excluded.verification_summary",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -591,9 +604,11 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":range_end": record.range_end_seconds,
             ":embed_metadata": record.embed_metadata,
             ":embed_thumbnail": record.embed_thumbnail,
+            ":verification_summary": record.verification_summary,
             ":embed_subtitles": record.embed_subtitles,
             ":split_chapters": record.split_chapters,
             ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
+            ":queue_rule_host_limit": record.queue_rule_host_limit.map(|limit| limit as i64),
         },
     )?;
     Ok(())
@@ -652,21 +667,65 @@ fn first_eligible_queued_download_id(
     connection: &Connection,
     active_host_counts: &HashMap<String, usize>,
     per_host_limit: usize,
+    excluded_ids: &HashSet<String>,
 ) -> Result<Option<String>> {
+    // The caller tracks workers until they have fully stopped. Also consult
+    // claimed rows inside this transaction so concurrent claims see each other.
+    let mut active_counts = active_host_counts.clone();
+    let mut active_caps = HashMap::<String, usize>::new();
+    {
+        let mut statement = connection.prepare(
+            "SELECT url, queue_rule_host_limit FROM downloads
+             WHERE status IN ('Analyzing', 'Downloading', 'Post-processing', 'Pausing', 'Canceling')",
+        )?;
+        let rows = statement
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, host_limit_from_row(row, 1)?)))?;
+        let mut db_counts = HashMap::<String, usize>::new();
+        for row in rows {
+            let (url, limit) = row?;
+            let host = normalized_host_key(&url).unwrap_or_default();
+            *db_counts.entry(host.clone()).or_default() += 1;
+            if let Some(limit) = limit {
+                active_caps.entry(host).and_modify(|cap| *cap = (*cap).min(limit)).or_insert(limit);
+            }
+        }
+        for (host, count) in db_counts {
+            active_counts.entry(host).and_modify(|n| *n = (*n).max(count)).or_insert(count);
+        }
+    }
     let mut statement = connection.prepare(
-        "SELECT id, url FROM downloads WHERE status = 'Queued'
+        "SELECT id, url, queue_rule_host_limit FROM downloads WHERE status = 'Queued'
          ORDER BY priority DESC, queue_rank ASC, rowid ASC",
     )?;
-    let rows =
-        statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, host_limit_from_row(row, 2)?))
+    })?;
     for row in rows {
-        let (id, url) = row?;
+        let (id, url, job_cap) = row?;
+        if excluded_ids.contains(&id) {
+            continue;
+        }
         let host_key = normalized_host_key(&url).unwrap_or_default();
-        if active_host_counts.get(&host_key).copied().unwrap_or_default() < per_host_limit {
+        let limit = per_host_limit
+            .min(job_cap.unwrap_or(usize::MAX))
+            .min(active_caps.get(&host_key).copied().unwrap_or(usize::MAX));
+        if active_counts.get(&host_key).copied().unwrap_or_default() < limit {
             return Ok(Some(id));
         }
     }
     Ok(None)
+}
+
+fn host_limit_from_row(row: &Row<'_>, index: usize) -> rusqlite::Result<Option<usize>> {
+    let value: Option<i64> = row.get(index)?;
+    value
+        .map(|limit| {
+            usize::try_from(limit)
+                .ok()
+                .filter(|n| (1..=MAX_CONCURRENT_PER_HOST).contains(n))
+                .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(index, limit))
+        })
+        .transpose()
 }
 
 fn setting_value(connection: &Connection, key: &str) -> Result<Option<String>> {
@@ -691,7 +750,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -745,6 +804,8 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 embed_subtitles: row.get(45)?,
                 video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
                 embed_thumbnail: row.get(47)?,
+                verification_summary: row.get(49)?,
+                queue_rule_host_limit: host_limit_from_row(row, 48)?,
             })
         })
         .optional()?;
@@ -771,7 +832,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -829,6 +890,8 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             embed_subtitles: row.get(45)?,
             video_fallback_policy: video_fallback_policy_from_row(row, 46)?,
             embed_thumbnail: row.get(47)?,
+            verification_summary: row.get(49)?,
+            queue_rule_host_limit: host_limit_from_row(row, 48)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)

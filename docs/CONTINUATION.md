@@ -80,3 +80,13 @@ The current release suite passed with 263 passed, 0 failed and 1 ignored live-ne
 The release suite passed with 255 passed, 0 failed and 1 ignored live-network test. Release Clippy passed. The build used release-profile overrides LTO=false and codegen-units=16 after the default thin-LTO build ran out of memory. Formatting, Windows-target cargo-deny advisories, and license/source checks passed. The advisory check reported maintenance and yanked-package warnings. GitHub CI and security audit passed for 4bc8ef1. Windows UI, live chapter and subtitle downloads, keyboard navigation, clipboard, installer upgrade and signing acceptance remain open.
 
 Continue against the full master brief. Priorities include local conversion tools, remaining Windows runtime acceptance, installer upgrade and signing, and release metadata. Update the feature matrix with evidence. Preserve prompt.txt and avoid broad build-output cleanup.
+
+## Latest implementation slice
+
+- Queue rules apply to newly queued jobs. They match mode, host, playlist state and known size, then supply destination, schedule or per-host concurrency limits. Explicit choices take precedence.
+- Batch preview analyzes links and supports filtering and selection before queueing. Estimates can be unknown and cached metadata expires after five minutes.
+- Storage profiles use absolute path roots and free-space thresholds. Unavailable destinations can hold or fail new jobs. Matching is lexical and does not identify hardware or resolve symlinks.
+- Completion checks local output size and media properties with bounded FFprobe calls. Verification results persist in item details independently of download completion. Files are retained when verification fails or is inconclusive. No trusted remote digest is assumed.
+- Post-processing labels follow recognized yt-dlp progress events. Unknown processors use a generic label.
+- The in-app command palette searches a fixed navigation catalog. Its default Ctrl+K shortcut is configurable in Inbox with validation for reserved shortcuts.
+- Release suite passed with 308 passed and 1 ignored. Formatting and release Clippy passed. The Inbox scrolling change was made during compilation and checked by the subsequent release Clippy run. Windows UI, live download and disconnected-drive acceptance remain open. Record GitHub results when available.

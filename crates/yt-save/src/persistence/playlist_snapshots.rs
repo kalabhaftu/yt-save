@@ -172,34 +172,64 @@ mod tests {
 
     #[tokio::test]
     async fn versions_compare_by_identity_and_keep_history() {
-        let directory = std::env::temp_dir()
-            .join(format!("yt-save-snapshots-{}", uuid::Uuid::new_v4()));
+        let directory =
+            std::env::temp_dir().join(format!("yt-save-snapshots-{}", uuid::Uuid::new_v4()));
         let store = Store::open(directory.join("state.sqlite")).unwrap();
-        store.create_playlist_subscription(
-            "sub".into(), "https://example.test/playlist/1".into(),
-            "List".into(), "Example".into(), 1,
-        ).await.unwrap();
-        store.record_playlist_subscription_check(
-            "sub".into(), "List".into(), "Example".into(), 2,
-            vec![entry("a", "Original", true), entry("b", "Second", true), entry("c", "Third", false)],
-        ).await.unwrap();
-        store.record_playlist_subscription_check(
-            "sub".into(), "Renamed".into(), "Example".into(), 3,
-            vec![entry("c", "Third", true), entry("a", "Renamed", false), entry("d", "New", true)],
-        ).await.unwrap();
-        let difference = store.latest_playlist_snapshot_difference("sub".into()).await.unwrap().unwrap();
+        store
+            .create_playlist_subscription(
+                "sub".into(),
+                "https://example.test/playlist/1".into(),
+                "List".into(),
+                "Example".into(),
+                1,
+            )
+            .await
+            .unwrap();
+        store
+            .record_playlist_subscription_check(
+                "sub".into(),
+                "List".into(),
+                "Example".into(),
+                2,
+                vec![
+                    entry("a", "Original", true),
+                    entry("b", "Second", true),
+                    entry("c", "Third", false),
+                ],
+            )
+            .await
+            .unwrap();
+        store
+            .record_playlist_subscription_check(
+                "sub".into(),
+                "Renamed".into(),
+                "Example".into(),
+                3,
+                vec![
+                    entry("c", "Third", true),
+                    entry("a", "Renamed", false),
+                    entry("d", "New", true),
+                ],
+            )
+            .await
+            .unwrap();
+        let difference =
+            store.latest_playlist_snapshot_difference("sub".into()).await.unwrap().unwrap();
         assert_eq!(difference.added, vec!["d"]);
         assert_eq!(difference.removed, vec!["b"]);
         assert_eq!(difference.unavailable, vec!["a"]);
         assert_eq!(difference.restored, vec!["c"]);
-        store.with_connection(|connection| {
-            let count: i64 = connection.query_row(
-                "SELECT count(*) FROM playlist_snapshots WHERE subscription_id = 'sub'",
-                [], |row| row.get(0),
-            )?;
-            assert_eq!(count, 2);
-            Ok(())
-        }).unwrap();
+        store
+            .with_connection(|connection| {
+                let count: i64 = connection.query_row(
+                    "SELECT count(*) FROM playlist_snapshots WHERE subscription_id = 'sub'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 2);
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
     }

@@ -88,10 +88,22 @@ impl Store {
     /// Returns the first queued item whose normalized host is below its active worker limit.
     ///
     /// Items that cannot produce an HTTP(S) host key share the empty-string bucket.
+    #[cfg(test)]
     pub async fn next_queued_download_with_host_limit(
         &self,
         active_host_counts: HashMap<String, usize>,
         per_host_limit: usize,
+    ) -> Result<Option<DownloadRecord>> {
+        self.next_queued_download_excluding(active_host_counts, per_host_limit, HashSet::new())
+            .await
+    }
+
+    /// Select the first host-eligible queued job outside this dispatch pass's blocked IDs.
+    pub async fn next_queued_download_excluding(
+        &self,
+        active_host_counts: HashMap<String, usize>,
+        per_host_limit: usize,
+        excluded_ids: HashSet<String>,
     ) -> Result<Option<DownloadRecord>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -100,6 +112,7 @@ impl Store {
                     connection,
                     &active_host_counts,
                     per_host_limit,
+                    &excluded_ids,
                 )?;
                 match id {
                     Some(id) => load_download_by_id(connection, &id),
@@ -163,11 +176,31 @@ impl Store {
     ///
     /// Due scheduled rows are promoted and queue order, cancellation, and eligibility are checked
     /// in the same immediate transaction as the claim.
+    #[cfg(test)]
     pub async fn claim_queued_download_if_host_eligible(
         &self,
         id: &str,
         active_host_counts: HashMap<String, usize>,
         per_host_limit: usize,
+        updated_at: i64,
+    ) -> Result<Option<DownloadRecord>> {
+        self.claim_queued_download_excluding(
+            id,
+            active_host_counts,
+            per_host_limit,
+            HashSet::new(),
+            updated_at,
+        )
+        .await
+    }
+
+    /// Recheck the same exclusions and host limits atomically with the claim.
+    pub async fn claim_queued_download_excluding(
+        &self,
+        id: &str,
+        active_host_counts: HashMap<String, usize>,
+        per_host_limit: usize,
+        excluded_ids: HashSet<String>,
         updated_at: i64,
     ) -> Result<Option<DownloadRecord>> {
         let store = self.clone();
@@ -188,6 +221,7 @@ impl Store {
                     &transaction,
                     &active_host_counts,
                     per_host_limit,
+                    &excluded_ids,
                 )?;
                 if next_id.as_deref() != Some(id.as_str()) {
                     transaction.commit()?;
@@ -536,7 +570,7 @@ impl Store {
                          total_bytes = :total, speed_bytes_per_second = :speed,
                          eta_seconds = :eta, output_path = :output, error = :error,
                          updated_at = :updated, media_id = :media_id, media_identity = :media_identity,
-                         chapter_paths = :chapter_paths
+                         chapter_paths = :chapter_paths, verification_summary = :verification_summary
                      WHERE id = :id
                        AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
                     named_params! {
@@ -555,6 +589,7 @@ impl Store {
                         ":media_id": record.media_id,
                         ":media_identity": media_archive::media_identity(&record),
                         ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
+                        ":verification_summary": record.verification_summary,
                     },
                 )?;
                 Ok(affected > 0)
@@ -627,7 +662,7 @@ impl Store {
                          progress = :progress, downloaded_bytes = :downloaded,
                          total_bytes = :total, speed_bytes_per_second = :speed,
                          eta_seconds = :eta, output_path = :output, error = :error,
-                         chapter_paths = :chapter_paths, media_id = :media_id,
+                         chapter_paths = :chapter_paths, verification_summary = :verification_summary, media_id = :media_id,
                          media_identity = :media_identity,
                          updated_at = :updated
                      WHERE id = :id
@@ -645,6 +680,7 @@ impl Store {
                         ":output": record.output_path,
                         ":error": record.error,
                         ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
+                        ":verification_summary": record.verification_summary,
                         ":media_id": record.media_id,
                         ":media_identity": media_archive::media_identity(&record),
                         ":updated": record.updated_at,

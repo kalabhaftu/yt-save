@@ -1394,9 +1394,13 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    /// Optional per-host concurrency cap captured by a queue rule.
+    pub queue_rule_host_limit: Option<usize>,
     pub split_chapters: bool,
     /// Verified chapter output files, in playback order.
     pub chapter_paths: Vec<String>,
+    /// Local post-download verification result, independent of download completion.
+    pub verification_summary: Option<String>,
     pub embed_metadata: bool,
     pub embed_thumbnail: bool,
     pub embed_subtitles: bool,
@@ -1485,8 +1489,10 @@ pub fn normalize_download_annotations(notes: &str, tags: &str) -> Result<(String
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            queue_rule_host_limit: None,
             split_chapters: false,
             chapter_paths: Vec::new(),
+            verification_summary: None,
             embed_metadata: false,
             embed_thumbnail: false,
             embed_subtitles: false,

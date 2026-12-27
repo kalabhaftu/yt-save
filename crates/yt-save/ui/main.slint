@@ -1,4 +1,6 @@
 import { SessionsPanel, SessionRow, SessionJobRow } from "sessions.slint";
+import { CommandPalette, PaletteCommand } from "command_palette.slint";
+export { PaletteCommand } from "command_palette.slint";
 export { SessionRow, SessionJobRow } from "sessions.slint";
 import { CheckBox, ComboBox, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 
@@ -21,6 +23,14 @@ struct PlaylistEntryRowData {
     row-index: int,
     ordinal: string,
     title: string,
+    selectable: bool,
+    selected: bool,
+}
+
+export struct BatchPreviewRow {
+    row-index: int,
+    title: string,
+    detail: string,
     selectable: bool,
     selected: bool,
 }
@@ -124,6 +134,17 @@ export component MainWindow inherits Window {
     min-height: 620px;
     background: #0c0e15;
 
+    in-out property <bool> palette-open: false;
+    in-out property <string> palette-query: "";
+    in property <[PaletteCommand]> palette-commands: [];
+    callback palette-query-changed(string);
+    callback palette-shortcut-matches(string, bool, bool, bool) -> bool;
+    callback palette-shortcut-save-requested(bool, bool, bool, string);
+    in-out property <bool> palette-shortcut-control: true;
+    in-out property <bool> palette-shortcut-alt: false;
+    in-out property <bool> palette-shortcut-shift: false;
+    in-out property <string> palette-shortcut-key: "K";
+
     in-out property <string> url-input: "";
     in property <bool> cookie-support-enabled: false;
     in property <string> cookie-support-status: "";
@@ -131,6 +152,11 @@ export component MainWindow inherits Window {
     in-out property <bool> multiple-links-mode: false;
     in-out property <string> batch-url-input: "";
     in-out property <bool> batch-enqueue-in-progress: false;
+    in-out property <[BatchPreviewRow]> batch-preview-rows: [];
+    in-out property <string> batch-preview-summary: "";
+    in-out property <string> batch-preview-filter: "";
+    in-out property <int> batch-preview-selected-count: 0;
+    in-out property <bool> batch-preview-busy: false;
     in-out property <bool> audio-only: false;
     in-out property <bool> video-only: false;
     in-out property <bool> subtitle-only: false;
@@ -154,6 +180,7 @@ export component MainWindow inherits Window {
     in-out property <string> scheduled-limits-concurrency: "1";
     in-out property <string> scheduled-limits-speed: "Unlimited";
     in-out property <string> disk-min-free-gib: "0";
+    in-out property <string> storage-profiles-json: "[]";
     in-out property <bool> organize-media-folders: true;
     in-out property <bool> group-downloads-by-site: false;
     in-out property <string> audio-format: "original";
@@ -228,12 +255,16 @@ export component MainWindow inherits Window {
     in-out property <bool> clipboard-history-enabled: false;
     in-out property <int> clipboard-history-selected: 0;
     in-out property <string> intent-rules-json: "[]";
+    in-out property <string> queue-rules-json: "[]";
+    in-out property <bool> apply-queue-rules: false;
+    in-out property <bool> override-queue-rule-destination: false;
     in-out property <bool> show-intent-editor: false;
     callback clipboard-history-save-requested(bool);
     callback clipboard-history-clear-requested();
     callback clipboard-history-select-requested(string, bool);
     callback clipboard-history-queue-requested();
     callback intent-rules-save-requested(string);
+    callback queue-rules-save-requested(string, bool);
     in-out property <string> inbox-input: "";
     callback inbox-opened();
     callback inbox-add-requested(string);
@@ -350,6 +381,12 @@ export component MainWindow inherits Window {
     callback cookie-runtime-download-requested();
     callback enqueue-requested(string);
     callback enqueue-batch-requested(string);
+    callback batch-preview-requested(string);
+    callback batch-preview-input-changed();
+    callback batch-preview-toggle(int);
+    callback batch-preview-select(bool);
+    callback batch-preview-filter-changed(string);
+    callback batch-preview-queue();
     callback playlist-entry-toggle-requested(int);
     callback playlist-selection-set-requested(bool);
     callback playlist-range-selection-requested(string, string);
@@ -440,6 +477,7 @@ export component MainWindow inherits Window {
     callback network-inspect-requested();
     callback scheduled-limits-save-requested(bool, string, string, string, string);
     callback disk-policy-save-requested(string);
+    callback storage-profiles-save-requested(string);
     callback subtitle-preferences-changed(string, string, bool);
     callback max-concurrent-per-host-requested(string);
     callback concurrent-fragments-requested(string);
@@ -519,6 +557,9 @@ export component MainWindow inherits Window {
         root.auto-retry-attempts-requested(root.auto-retry-attempts);
     }
 
+    changed batch-url-input => {
+        root.batch-preview-input-changed();
+    }
     changed url-input => {
         if root.url-input != root.format-choice-display-url {
             root.selected-format = "Automatic (quality preset)";
@@ -550,6 +591,21 @@ export component MainWindow inherits Window {
         root.subscriptions-view-requested(root.show-subscriptions);
     }
 
+    global-keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-click: false;
+        focus-on-tab-navigation: false;
+        capture-key-pressed(event) => {
+            if !event.modifiers.meta && (event.modifiers.control || event.modifiers.alt) && root.palette-shortcut-matches(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift) {
+                root.palette-open = true;
+                root.palette-query = "";
+                root.palette-query-changed("");
+                palette.focus-search();
+                return accept;
+            }
+            return reject;
+        }
     VerticalLayout {
         spacing: 0px;
 
@@ -1604,7 +1660,13 @@ export component MainWindow inherits Window {
                     apply-requested(id) => { root.session-apply-requested(id); root.show-sessions = false; }
                 }
 
-                if root.show-inbox : VerticalLayout {
+                if root.show-inbox : ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: inbox-content.preferred-height;
+                    inbox-content := VerticalLayout {
+                    width: parent.width;
+                    height: self.preferred-height;
                     padding: 36px;
                     spacing: 14px;
                     Text { text: "Download inbox"; color: #f2f3f8; font-size: 27px; font-weight: 700; }
@@ -1620,6 +1682,30 @@ export component MainWindow inherits Window {
                         Text { text: "Website rules are matched when you analyze a link. Actions are automatic, review, audio, video, playlist_picker or queue_only."; color: #aab2c8; font-size: 12px; wrap: word-wrap; }
                         TextEdit { text <=> root.intent-rules-json; height: 160px; }
                         ActionButton { label: "Save website rules"; primary: true; clicked => { root.intent-rules-save-requested(root.intent-rules-json); } }
+                    }
+                    Text { text: "Queue automation"; color: #c2c9dc; font-size: 15px; font-weight: 600; }
+                    CheckBox { text: "Apply queue rules to new downloads"; checked <=> root.apply-queue-rules; }
+                    CheckBox { text: "Keep selected save folder when queueing"; checked <=> root.override-queue-rule-destination; }
+                    Text { text: "Edit a JSON array of rules. Example fields: name, enabled, mode (audio_only), host, include_subdomains, playlist, minimum_bytes, destination, schedule_at (HH:MM), per_host_limit (1–8). First matching action wins. Manual schedules win."; color: #8c94aa; font-size: 11px; wrap: word-wrap; }
+                    TextEdit { text <=> root.queue-rules-json; height: 130px; }
+                    ActionButton { label: "Save queue rules"; clicked => { root.queue-rules-save-requested(root.queue-rules-json, root.apply-queue-rules); } }
+                    Text { text: "Storage profiles"; color: #c2c9dc; font-size: 15px; font-weight: 600; }
+                    Text { text: "Set per-folder reserves and disconnected behavior. Edit a JSON array with name, root, min_free_gib and disconnected (hold or fail). The most specific root wins."; color: #8c94aa; font-size: 11px; wrap: word-wrap; }
+                    TextEdit { text <=> root.storage-profiles-json; height: 110px; }
+                    ActionButton { label: "Save storage profiles"; clicked => { root.storage-profiles-save-requested(root.storage-profiles-json); } }
+                    Text { text: "Command palette shortcut"; color: #c2c9dc; font-size: 15px; font-weight: 600; }
+                    Text { text: "Choose Ctrl or Alt and one letter. Standard editing shortcuts are reserved."; color: #8c94aa; font-size: 11px; wrap: word-wrap; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        CheckBox { text: "Ctrl"; checked <=> root.palette-shortcut-control; }
+                        CheckBox { text: "Alt"; checked <=> root.palette-shortcut-alt; }
+                        CheckBox { text: "Shift"; checked <=> root.palette-shortcut-shift; }
+                        LineEdit { text <=> root.palette-shortcut-key; placeholder-text: "K"; horizontal-stretch: 1; }
+                        ActionButton {
+                            label: "Save shortcut";
+                            button-height: 32px;
+                            clicked => { root.palette-shortcut-save-requested(root.palette-shortcut-control, root.palette-shortcut-alt, root.palette-shortcut-shift, root.palette-shortcut-key); }
+                        }
                     }
                     HorizontalLayout {
                         spacing: 8px;
@@ -1648,8 +1734,9 @@ export component MainWindow inherits Window {
                         }
                     }
                     Text { text: "Clipboard history can be enabled in Settings. It requires clipboard monitoring."; color: #8c94aa; font-size: 11px; visible: !root.clipboard-history-enabled; }
+                    Text { text: "Saved links"; color: #c2c9dc; font-size: 15px; font-weight: 600; }
                     ListView {
-                        vertical-stretch: 1;
+                        height: 300px;
                         for link in root.inbox-links : Rectangle {
                             height: 52px;
                             background: #171b28;
@@ -1662,6 +1749,7 @@ export component MainWindow inherits Window {
                                 ActionButton { label: "Remove"; button-height: 32px; clicked => { root.inbox-remove-requested(link); } }
                             }
                         }
+                    }
                     }
                 }
 
@@ -1723,7 +1811,7 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        height: 894px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
+                        height: 894px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px) + (root.multiple-links-mode && root.batch-preview-summary != "" ? 242px : 0px);
                         background: #151925;
                         border-width: 1px;
                         border-color: #2a3043;
@@ -1800,7 +1888,7 @@ export component MainWindow inherits Window {
                                         placeholder-text: "Paste one HTTP(S) media URL per line";
                                         accessible-placeholder-text: "Paste up to 100 HTTP or HTTPS media URLs, one per line";
                                         font-size: 13px;
-                                        enabled: !root.batch-enqueue-in-progress;
+                                        enabled: !root.batch-enqueue-in-progress && !root.batch-preview-busy;
                                     }
                                 }
                                 HorizontalLayout {
@@ -1813,12 +1901,72 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                     }
                                     ActionButton {
+                                        label: root.batch-preview-busy ? "Inspecting..." : "Preview batch";
+                                        is-enabled: !root.batch-enqueue-in-progress && !root.batch-preview-busy;
+                                        button-height: 36px;
+                                        button-min-width: 110px;
+                                        clicked => { root.batch-preview-requested(root.batch-url-input); }
+                                    }
+                                    ActionButton {
                                         label: root.batch-enqueue-in-progress ? "Checking links…" : "Add links to queue";
                                         primary: true;
                                         is-enabled: !root.batch-enqueue-in-progress;
                                         button-height: 36px;
                                         button-min-width: 156px;
                                         clicked => { root.enqueue-batch-requested(root.batch-url-input); }
+                                    }
+                                }
+                                if root.batch-preview-summary != "" : VerticalLayout {
+                                    spacing: 6px;
+                                    Text { text: root.batch-preview-summary; color: #b8c5dd; font-size: 12px; }
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 6px;
+                                        LineEdit {
+                                            text <=> root.batch-preview-filter;
+                                            placeholder-text: "Filter preview";
+                                            edited => { root.batch-preview-filter-changed(self.text); }
+                                            horizontal-stretch: 1;
+                                        }
+                                        ActionButton {
+                                            label: "Select shown";
+                                            button-height: 28px;
+                                            button-min-width: 84px;
+                                            clicked => { root.batch-preview-select(true); }
+                                        }
+                                        ActionButton {
+                                            label: "Clear shown";
+                                            button-height: 28px;
+                                            button-min-width: 84px;
+                                            clicked => { root.batch-preview-select(false); }
+                                        }
+                                    }
+                                    ListView {
+                                        height: 150px;
+                                        for item in root.batch-preview-rows : Rectangle {
+                                            height: 42px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                CheckBox {
+                                                    checked: item.selected;
+                                                    enabled: item.selectable;
+                                                    toggled => { root.batch-preview-toggle(item.row-index); }
+                                                }
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    Text { text: item.title; color: #e4e6ef; font-size: 12px; overflow: elide; }
+                                                    Text { text: item.detail; color: #8c95ad; font-size: 10px; overflow: elide; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ActionButton {
+                                        label: "Queue selected with current settings";
+                                        primary: true;
+                                        is-enabled: root.batch-preview-selected-count > 0 && !root.batch-enqueue-in-progress && !root.batch-preview-busy;
+                                        button-height: 34px;
+                                        button-min-width: 190px;
+                                        clicked => { root.batch-preview-queue(); }
                                     }
                                 }
                             }
@@ -3369,6 +3517,25 @@ export component MainWindow inherits Window {
                 }
             }
         }
+    }
+    palette := CommandPalette {
+        width: parent.width;
+        height: parent.height;
+        open: root.palette-open;
+        commands: root.palette-commands;
+        query <=> root.palette-query;
+        query-changed(value) => { root.palette-query-changed(value); }
+        close-requested => { root.palette-open = false; }
+        command-selected(id) => {
+            root.palette-open = false;
+            root.show-library = id == "library";
+            root.show-subscriptions = id == "subscriptions";
+            root.show-inbox = id == "inbox";
+            root.show-sessions = id == "sessions";
+            if id == "inbox" { root.inbox-opened(); }
+            if id == "sessions" { root.session-select-requested(root.session-selected-id); }
+        }
+    }
     }
 }
 

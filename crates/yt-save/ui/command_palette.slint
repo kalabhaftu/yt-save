@@ -1,0 +1,100 @@
+import { LineEdit, ScrollView } from "std-widgets.slint";
+
+export struct PaletteCommand {
+    id: string,
+    title: string,
+    description: string,
+}
+
+// Place this after the main layout so it overlays the window.
+export component CommandPalette inherits Rectangle {
+    in property <bool> open: false;
+    in property <[PaletteCommand]> commands: [];
+    in-out property <string> query: "";
+    private property <int> selected: 0;
+    callback query-changed(string);
+    callback command-selected(string);
+    callback close-requested();
+
+    public function focus-search() { search.focus(); }
+
+    visible: open;
+    background: #090b12bb;
+    // Prevent clicks outside the panel from reaching the underlying controls.
+    TouchArea { clicked => { root.close-requested(); } }
+
+    scope := FocusScope {
+        x: (parent.width - self.width) / 2;
+        y: 64px;
+        width: min(560px, parent.width - 32px);
+        height: min(420px, parent.height - 80px);
+        enabled: root.open;
+        focus-on-click: false;
+        capture-key-pressed(event) => {
+            if event.text == Key.Escape {
+                root.close-requested();
+                return accept;
+            }
+            if event.text == Key.DownArrow {
+                root.selected = min(root.selected + 1, max(0, root.commands.length - 1));
+                return accept;
+            }
+            if event.text == Key.UpArrow {
+                root.selected = max(0, root.selected - 1);
+                return accept;
+            }
+            if event.text == Key.Return && root.commands.length > 0 {
+                root.command-selected(root.commands[root.selected].id);
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            background: #171b28;
+            border-color: #41465f;
+            border-width: 1px;
+            border-radius: 14px;
+            TouchArea { }
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                Text { text: "Command palette"; color: #f2f3f8; font-size: 20px; font-weight: 600; }
+                search := LineEdit {
+                    text <=> root.query;
+                    placeholder-text: "Search commands";
+                    edited(value) => {
+                        root.selected = 0;
+                        root.query-changed(value);
+                    }
+                }
+                Text {
+                    text: root.commands.length == 0 ? "No matching commands" : "Use Up / Down and Enter to select. Esc closes.";
+                    color: #aab2c8;
+                    font-size: 12px;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 4px;
+                        for command[index] in root.commands : Rectangle {
+                            height: 46px;
+                            border-radius: 8px;
+                            background: index == root.selected ? #302b52 : #202435;
+                            accessible-role: button;
+                            accessible-label: command.title;
+                            accessible-action-default => { root.command-selected(command.id); }
+                            VerticalLayout {
+                                padding-left: 10px;
+                                Text { text: command.title; color: #f2f3f8; font-weight: 600; }
+                                Text { text: command.description; color: #aab2c8; font-size: 11px; }
+                            }
+                            TouchArea {
+                                clicked => { root.command-selected(command.id); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

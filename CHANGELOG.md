@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add opt-in media metadata embedding and Windows destination-space preflight.
+- Release suite passed with 232 tests and one ignored live-network test.
+
 - Add time range downloads for individual video and audio links, with validated seconds, per-job snapshots and distinct output names.
 - Add versioned portable preferences export and staged import. Machine paths, sign-in data, clipboard consent and queue history stay local.
 - Add Copy info for analyzed media, keyboard focus and activation for buttons, and a socket timeout for stalled requests.

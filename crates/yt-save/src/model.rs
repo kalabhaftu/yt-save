@@ -495,6 +495,8 @@ impl FileCollisionPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadPresets {
     #[serde(default)]
+    pub embed_metadata: bool,
+    #[serde(default)]
     pub range_start_seconds: Option<f64>,
     #[serde(default)]
     pub range_end_seconds: Option<f64>,
@@ -744,6 +746,7 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            embed_metadata: false,
             range_start_seconds: None,
             range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
@@ -773,6 +776,7 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            embed_metadata: false,
             range_start_seconds: None,
             range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
@@ -822,6 +826,9 @@ pub struct MediaMetadata {
     #[serde(default)]
     pub upload_date: Option<String>,
     pub duration_seconds: Option<f64>,
+    /// Best size reported for the selected media, without summing individual formats.
+    #[serde(default)]
+    pub estimated_size_bytes: Option<u64>,
     pub thumbnail: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
@@ -1085,6 +1092,8 @@ impl MediaMetadata {
             creator: creator_source.and_then(|value| clean_display_text(&value, 100)),
             upload_date: upload_date_source.and_then(|value| clean_upload_date(&value)),
             duration_seconds: first_entry.get("duration").and_then(serde_json::Value::as_f64),
+            estimated_size_bytes: if is_playlist { selected_entry } else { Some(value) }
+                .and_then(reported_media_size),
             thumbnail: text(first_entry, "thumbnail"),
             description: description_source.and_then(|value| clean_display_text(&value, 420)),
             chapters: parse_media_chapters(first_entry),
@@ -1105,6 +1114,12 @@ impl MediaMetadata {
             automatic_subtitle_languages: subtitle_languages(first_entry, "automatic_captions"),
         }
     }
+}
+
+fn reported_media_size(value: &serde_json::Value) -> Option<u64> {
+    ["filesize", "filesize_approx"].into_iter().find_map(|field| {
+        value.get(field).and_then(serde_json::Value::as_u64).filter(|size| *size > 0)
+    })
 }
 
 /// Returns the normalized hostname for an HTTP(S) URL, excluding scheme and port.
@@ -1140,6 +1155,7 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    pub embed_metadata: bool,
     pub notes: String,
     pub tags: String,
     pub range_start_seconds: Option<f64>,
@@ -1224,6 +1240,7 @@ pub fn normalize_download_annotations(notes: &str, tags: &str) -> Result<(String
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            embed_metadata: false,
             notes: String::new(),
             tags: String::new(),
             range_start_seconds: None,
@@ -1408,6 +1425,31 @@ mod tests {
         assert_eq!(parsed.title, "Playlist");
         assert_eq!(parsed.playlist_entries.len(), 2);
         assert_eq!(parsed.playlist_entries[0].playlist_index, None);
+    }
+
+    #[test]
+    fn metadata_size_uses_only_reported_item_size() {
+        let parse = |value: serde_json::Value, index| {
+            MediaMetadata::from_yt_dlp_json_for_playlist_item(&value, "https://example.test", index)
+                .estimated_size_bytes
+        };
+        assert_eq!(
+            parse(serde_json::json!({"filesize": 123, "filesize_approx": 456}), None),
+            Some(123)
+        );
+        assert_eq!(
+            parse(serde_json::json!({"filesize": 0, "filesize_approx": 456}), None),
+            Some(456)
+        );
+        assert_eq!(
+            parse(serde_json::json!({"filesize": -1, "formats": [{"filesize": 123}]}), None),
+            None
+        );
+        let playlist = serde_json::json!({"filesize": 999, "entries": [
+            {"playlist_index": 1, "filesize": 123}, {"playlist_index": 2, "filesize_approx": 456}
+        ]});
+        assert_eq!(parse(playlist.clone(), None), None);
+        assert_eq!(parse(playlist, Some(2)), Some(456));
     }
 
     #[test]

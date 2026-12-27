@@ -211,7 +211,8 @@ impl Store {
                     range_start_seconds REAL,
                     range_end_seconds REAL,
                     notes TEXT NOT NULL DEFAULT '',
-                    tags TEXT NOT NULL DEFAULT ''
+                    tags TEXT NOT NULL DEFAULT '',
+                    embed_metadata INTEGER NOT NULL DEFAULT 0 CHECK (embed_metadata IN (0, 1))
                  );
                  CREATE TABLE IF NOT EXISTS media_archive (
                     media_identity TEXT NOT NULL,
@@ -347,6 +348,7 @@ impl Store {
                 ("range_end_seconds", "REAL"),
                 ("notes", "TEXT NOT NULL DEFAULT ''"),
                 ("tags", "TEXT NOT NULL DEFAULT ''"),
+                ("embed_metadata", "INTEGER NOT NULL DEFAULT 0"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -438,7 +440,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container, range_start_seconds, range_end_seconds
+            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -451,7 +453,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
             :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
-            :range_start, :range_end
+            :range_start, :range_end, :embed_metadata
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -481,7 +483,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             collision_policy=excluded.collision_policy, media_id=excluded.media_id,
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
             video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
-            range_end_seconds=excluded.range_end_seconds",
+            range_end_seconds=excluded.range_end_seconds, embed_metadata=excluded.embed_metadata",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -525,6 +527,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":video_container": record.video_container.as_database_value(),
             ":range_start": record.range_start_seconds,
             ":range_end": record.range_end_seconds,
+            ":embed_metadata": record.embed_metadata,
         },
     )?;
     Ok(())
@@ -622,7 +625,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -670,6 +673,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 range_end_seconds: row.get(39)?,
                 notes: row.get(40)?,
                 tags: row.get(41)?,
+                embed_metadata: row.get(42)?,
             })
         })
         .optional()?;
@@ -696,7 +700,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -748,6 +752,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             range_end_seconds: row.get(39)?,
             notes: row.get(40)?,
             tags: row.get(41)?,
+            embed_metadata: row.get(42)?,
         })
     })?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)

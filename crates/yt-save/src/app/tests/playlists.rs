@@ -39,6 +39,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         },
     ];
     let presets = DownloadPresets {
+        embed_metadata: false,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: Default::default(),

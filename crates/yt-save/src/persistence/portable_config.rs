@@ -109,6 +109,7 @@ impl Store {
                     ("new_download_video_container", downloads.video_container.as_database_value().to_owned()),
                     ("new_download_range_start", downloads.range_start_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_range_end", downloads.range_end_seconds.map(|v| v.to_string()).unwrap_or_default()),
+                    ("new_download_embed_metadata", downloads.embed_metadata.to_string()),
                     ("organize_media_folders", config.organize_media_folders.to_string()),
                     ("group_downloads_by_site", config.group_downloads_by_site.to_string()),
                     ("skip_duplicate_media", config.skip_duplicate_media.to_string()),

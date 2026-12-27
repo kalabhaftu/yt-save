@@ -56,6 +56,7 @@ pub(crate) fn is_retryable_engine_error(error: &anyhow::Error) -> bool {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DownloadOptions {
+    embed_metadata: bool,
     range_start_seconds: Option<f64>,
     range_end_seconds: Option<f64>,
     mode: DownloadMode,
@@ -79,6 +80,7 @@ pub(crate) struct DownloadOptions {
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
+            embed_metadata: false,
             range_start_seconds: None,
             range_end_seconds: None,
             mode: DownloadMode::default(),
@@ -108,6 +110,7 @@ impl DownloadOptions {
         audio_quality: AudioQuality,
     ) -> Self {
         Self {
+            embed_metadata: false,
             range_start_seconds: None,
             range_end_seconds: None,
             mode,
@@ -137,6 +140,11 @@ impl DownloadOptions {
     pub(crate) fn with_time_range(mut self, start: Option<f64>, end: Option<f64>) -> Self {
         self.range_start_seconds = start;
         self.range_end_seconds = end;
+        self
+    }
+
+    pub(crate) fn with_embed_metadata(mut self, enabled: bool) -> Self {
+        self.embed_metadata = enabled;
         self
     }
 
@@ -781,6 +789,17 @@ impl DownloadEngine {
         validate_output_directory(output_directory)?;
         validate_time_range(options.range_start_seconds, options.range_end_seconds)
             .map_err(anyhow::Error::msg)?;
+        if options.embed_metadata {
+            if !matches!(
+                options.mode,
+                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+            ) {
+                bail!("Embedding metadata is available for video and audio downloads only.");
+            }
+            if !self.dependencies.ffmpeg.is_file() {
+                bail!("Embedding metadata requires the bundled FFmpeg executable.");
+            }
+        }
         let has_range =
             options.range_start_seconds.is_some() || options.range_end_seconds.is_some();
         if has_range {
@@ -835,6 +854,9 @@ impl DownloadEngine {
             output_template = format!("{stem} [{id}]{extension}");
         }
         let mut command = self.base_command();
+        if options.embed_metadata {
+            command.arg("--embed-metadata").arg("--no-embed-info-json");
+        }
         if has_range {
             let start = time_range_seconds(options.range_start_seconds.unwrap_or(0.0));
             let end = options
@@ -2062,6 +2084,51 @@ mod tests {
                     "https://example.test/list",
                     Some(1),
                     DownloadOptions::default().with_time_range(Some(1.0), None)
+                )
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedding_metadata_requires_ffmpeg_and_a_media_mode() {
+        let root = std::env::temp_dir().join(format!("yt-save-engine-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ffmpeg = root.join("ffmpeg.exe");
+        let engine = DownloadEngine::new(
+            DependencyPaths {
+                directory: root.clone(),
+                yt_dlp: root.join("yt-dlp.exe"),
+                deno: root.join("deno.exe"),
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: root.join("ffprobe.exe"),
+            },
+            root.clone(),
+        );
+        let options = DownloadOptions::default().with_embed_metadata(true);
+        assert!(
+            engine.download_command("https://example.test/watch", None, options.clone()).is_err()
+        );
+        std::fs::write(ffmpeg, b"fixture").unwrap();
+        let args = engine
+            .download_command("https://example.test/watch", None, options)
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--embed-metadata"));
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/watch",
+                    None,
+                    DownloadOptions::new(
+                        DownloadMode::MetadataOnly,
+                        AudioFormat::Original,
+                        AudioQuality::Best
+                    )
+                    .with_embed_metadata(true)
                 )
                 .is_err()
         );

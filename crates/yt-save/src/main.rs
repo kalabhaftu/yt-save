@@ -14,6 +14,7 @@ mod app_update;
 mod clipboard_monitor;
 mod cookie_auth;
 mod dependencies;
+mod disk_space;
 mod engine;
 mod history;
 mod model;

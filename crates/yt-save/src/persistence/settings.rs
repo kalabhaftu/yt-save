@@ -224,6 +224,9 @@ impl Store {
                     video_quality.as_deref(),
                     speed_limit.as_deref(),
                 );
+                presets.embed_metadata = setting_value(connection, "new_download_embed_metadata")?
+                    .as_deref()
+                    == Some("true");
                 presets.collision_policy = setting_value(connection, "download_collision_policy")?
                     .as_deref()
                     .and_then(FileCollisionPolicy::from_database_value)
@@ -857,7 +860,8 @@ impl Store {
                         ('new_download_video_codec', :video_codec, :updated),
                         ('new_download_video_container', :video_container, :updated),
                         ('new_download_range_start', :range_start, :updated),
-                        ('new_download_range_end', :range_end, :updated)
+                        ('new_download_range_end', :range_end, :updated),
+                        ('new_download_embed_metadata', :embed_metadata, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
                      WHERE app_settings.updated_at <= excluded.updated_at",
@@ -872,6 +876,7 @@ impl Store {
                         ":video_container": presets.video_container.as_database_value(),
                         ":range_start": presets.range_start_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),
+                        ":embed_metadata": presets.embed_metadata.to_string(),
                         ":updated": updated_at,
                     },
                 )?;

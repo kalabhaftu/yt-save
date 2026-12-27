@@ -334,6 +334,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let store = Store::open(db_path.clone()).unwrap();
     assert_eq!(store.load_download_presets().await.unwrap(), DownloadPresets::default());
     let audio_presets = DownloadPresets {
+        embed_metadata: true,
         range_start_seconds: Some(1.5),
         range_end_seconds: Some(10.0),
         video_codec: VideoCodecPreference::H265,
@@ -355,6 +356,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..audio_presets };
     assert_eq!(store.load_download_presets().await.unwrap(), audio_presets_with_speed);
     let presets = DownloadPresets {
+        embed_metadata: false,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: VideoCodecPreference::Vp9,
@@ -440,6 +442,7 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
     store.set_download_speed_limit(newer_speed_limit, 20).await.unwrap();
 
     let older_enqueue_presets = DownloadPresets {
+        embed_metadata: false,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: VideoCodecPreference::Automatic,
@@ -586,6 +589,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let db_path = temp_dir.join("state.sqlite");
     let store = Store::open(db_path.clone()).unwrap();
     let job_presets = DownloadPresets {
+        embed_metadata: true,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: VideoCodecPreference::H264,
@@ -608,6 +612,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     job.collision_policy = job_presets.collision_policy;
     store.save_download(job).await.unwrap();
     let resume_presets = DownloadPresets {
+        embed_metadata: false,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: VideoCodecPreference::H265,
@@ -635,6 +640,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     store.save_download(paused_job).await.unwrap();
 
     let current_form = DownloadPresets {
+        embed_metadata: true,
         range_start_seconds: None,
         range_end_seconds: None,
         video_codec: VideoCodecPreference::Av1,

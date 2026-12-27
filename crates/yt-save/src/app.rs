@@ -470,6 +470,11 @@ fn playlist_subscription_auto_queue_items(
             record.collision_policy = presets.collision_policy;
             record.video_codec = presets.video_codec;
             record.video_container = presets.video_container;
+            record.embed_metadata = presets.embed_metadata
+                && matches!(
+                    presets.mode,
+                    DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                );
             record.range_start_seconds = presets.range_start_seconds;
             record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
@@ -1157,6 +1162,7 @@ pub fn run() -> Result<()> {
     window.set_video_container(video_container_label(download_presets.video_container).into());
     window.set_range_start(time_range_label(download_presets.range_start_seconds).into());
     window.set_range_end(time_range_label(download_presets.range_end_seconds).into());
+    window.set_embed_metadata(download_presets.embed_metadata);
     window.set_skip_duplicate_media(runtime.block_on(store.load_skip_duplicate_media())?);
     window.set_organize_media_folders(organize_media_folders);
     window.set_group_downloads_by_site(group_downloads_by_site);
@@ -3352,6 +3358,7 @@ pub fn run() -> Result<()> {
             presets.collision_policy = current.collision_policy;
             presets.video_codec = current.video_codec;
             presets.video_container = current.video_container;
+            presets.embed_metadata = current.embed_metadata;
             presets.range_start_seconds = current.range_start_seconds;
             presets.range_end_seconds = current.range_end_seconds;
         }
@@ -3364,6 +3371,7 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             presets.mode = DownloadMode::ThumbnailOnly;
         }
+        presets.embed_metadata &= matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
         let store = queue_subscription_store.clone();
         let review = queue_subscription_review.clone();
         let weak_window = queue_subscription_window.clone();
@@ -3424,6 +3432,7 @@ pub fn run() -> Result<()> {
                     record.collision_policy = presets.collision_policy;
                     record.video_codec = presets.video_codec;
                     record.video_container = presets.video_container;
+                    record.embed_metadata = presets.embed_metadata;
                     record.range_start_seconds = presets.range_start_seconds;
                     record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
@@ -3634,6 +3643,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.embed_metadata = current.embed_metadata;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -3644,6 +3654,7 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
         if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
             && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
         {
@@ -3653,6 +3664,7 @@ pub fn run() -> Result<()> {
         record.collision_policy = download_presets.collision_policy;
         record.video_codec = download_presets.video_codec;
         record.video_container = download_presets.video_container;
+        record.embed_metadata = download_presets.embed_metadata;
         record.range_start_seconds = download_presets.range_start_seconds;
         record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
@@ -3950,6 +3962,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.embed_metadata = current.embed_metadata;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -3960,6 +3973,7 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
         if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
             && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
         {
@@ -4421,6 +4435,7 @@ pub fn run() -> Result<()> {
             download_presets.collision_policy = current.collision_policy;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
+            download_presets.embed_metadata = current.embed_metadata;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -4433,6 +4448,7 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
         let filename_template = match selected_filename_template_state.lock() {
             Ok(template) => template.clone(),
             Err(_) => {
@@ -4500,6 +4516,7 @@ pub fn run() -> Result<()> {
                 record.collision_policy = download_presets.collision_policy;
                 record.video_codec = download_presets.video_codec;
                 record.video_container = download_presets.video_container;
+                record.embed_metadata = download_presets.embed_metadata;
                 record.range_start_seconds = download_presets.range_start_seconds;
                 record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
@@ -4858,6 +4875,40 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let metadata_state = presets_state.clone();
+    let metadata_generation = presets_generation.clone();
+    let metadata_lock = presets_write_lock.clone();
+    let metadata_store = presets_store.clone();
+    let metadata_events = presets_events.clone();
+    let metadata_handle = presets_handle.clone();
+    window.on_embed_metadata_changed(move |enabled| {
+        let current = match metadata_state.lock() {
+            Ok(mut current) => {
+                current.embed_metadata = enabled;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
+        };
+        let generation_state = metadata_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = metadata_lock.clone();
+        let store = metadata_store.clone();
+        let events = metadata_events.clone();
+        metadata_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save embedded metadata preference");
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not save metadata preference: {error}")));
+            }
+        });
+    });
     let range_state = presets_state.clone();
     let range_generation = presets_generation.clone();
     let range_lock = presets_write_lock.clone();
@@ -5036,6 +5087,7 @@ pub fn run() -> Result<()> {
                     presets.video_container = current.video_container;
                     presets.range_start_seconds = current.range_start_seconds;
                     presets.range_end_seconds = current.range_end_seconds;
+                    presets.embed_metadata = current.embed_metadata;
                     *current = presets;
                 }
                 Err(_) => {
@@ -5330,6 +5382,7 @@ pub fn run() -> Result<()> {
         window.set_video_container(video_container_label(preset.presets.video_container).into());
         window.set_range_start(time_range_label(preset.presets.range_start_seconds).into());
         window.set_range_end(time_range_label(preset.presets.range_end_seconds).into());
+        window.set_embed_metadata(preset.presets.embed_metadata);
         window.set_audio_format(preset.presets.audio_format.as_database_value().into());
         window.set_audio_quality(preset.presets.audio_quality.as_database_value().into());
         window.set_video_quality(preset.presets.video_quality.label().into());
@@ -6837,6 +6890,36 @@ async fn run_download_job(
                     _ => {}
                 }
             }
+            let destination = PathBuf::from(&active.download_directory);
+            let media = matches!(
+                active.download_mode,
+                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+            );
+            let estimate = if media { metadata.estimated_size_bytes } else { None };
+            let space_check = tokio::task::spawn_blocking(move || {
+                let available = crate::disk_space::available_bytes(&destination).map_err(|error| {
+                    format!("The save folder is unavailable. Reconnect the drive or select an available folder, then retry. {error}")
+                })?;
+                crate::disk_space::check_available_space(available, estimate, media)
+            })
+            .await
+            .unwrap_or_else(|error| Err(format!("Could not check destination space: {error}")));
+            if let Err(message) = space_check {
+                active.status = "Failed".to_owned();
+                active.error = Some(message.clone());
+                active.updated_at = now();
+                if let Err(error) = finish_failed_job(active.clone(), &store).await {
+                    error!(%error, job_id = %active.id, "persist destination preflight failure");
+                }
+                let _ = events.send(UiEvent::Refresh);
+                let _ = events.send(UiEvent::Status(message));
+                return;
+            }
+            if media && estimate.is_none() {
+                let _ = events.send(UiEvent::Status(
+                    "Destination checked. The source did not provide a size estimate; only the minimum free-space reserve was checked.".to_owned(),
+                ));
+            }
             active.status = "Downloading".to_owned();
             active.updated_at = now();
             active.error = None;
@@ -6963,6 +7046,15 @@ async fn run_download_job(
                     .with_collision_policy(active.collision_policy, &active.id)
                     .with_video_output_preferences(active.video_codec, active.video_container)
                     .with_time_range(active.range_start_seconds, active.range_end_seconds)
+                    .with_embed_metadata(
+                        active.embed_metadata
+                            && matches!(
+                                active.download_mode,
+                                DownloadMode::Video
+                                    | DownloadMode::VideoOnly
+                                    | DownloadMode::AudioOnly
+                            ),
+                    )
                     .with_subtitle_options(
                         active.subtitle_languages.clone(),
                         active.subtitle_format,
@@ -7352,6 +7444,7 @@ fn queued_batch_record(
     record.collision_policy = settings.presets.collision_policy;
     record.video_codec = settings.presets.video_codec;
     record.video_container = settings.presets.video_container;
+    record.embed_metadata = settings.presets.embed_metadata;
     record.range_start_seconds = settings.presets.range_start_seconds;
     record.range_end_seconds = settings.presets.range_end_seconds;
     record.download_mode = settings.presets.mode;
@@ -7765,6 +7858,7 @@ async fn filter_duplicate_records(
                     && other.video_quality == record.video_quality
                     && other.video_codec == record.video_codec
                     && other.video_container == record.video_container
+                    && other.embed_metadata == record.embed_metadata
                     && other.range_start_seconds == record.range_start_seconds
                     && other.range_end_seconds == record.range_end_seconds
                     && other.selected_format_id == record.selected_format_id
@@ -7942,6 +8036,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.collision_policy = completed.collision_policy;
     next.video_codec = completed.video_codec;
     next.video_container = completed.video_container;
+    next.embed_metadata = completed.embed_metadata;
     next.range_start_seconds = completed.range_start_seconds;
     next.range_end_seconds = completed.range_end_seconds;
     next.download_directory = completed.download_directory.clone();

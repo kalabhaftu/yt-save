@@ -122,6 +122,7 @@ async fn download_state_survives_reopening_the_database() {
     record.video_container = VideoContainer::Mkv;
     record.range_start_seconds = Some(1.25);
     record.range_end_seconds = Some(10.5);
+    record.embed_metadata = true;
     record.downloaded_bytes = Some(345);
     record.total_bytes = Some(1_000);
     record.eta_seconds = Some(12);
@@ -150,6 +151,7 @@ async fn download_state_survives_reopening_the_database() {
     assert_eq!(rows[0].video_container, VideoContainer::Mkv);
     assert_eq!(rows[0].range_start_seconds, Some(1.25));
     assert_eq!(rows[0].range_end_seconds, Some(10.5));
+    assert!(rows[0].embed_metadata);
     assert!(rows[0].queue_order > 0);
     assert_eq!(rows[0].priority, 0);
     std::fs::remove_dir_all(temp_dir).unwrap();

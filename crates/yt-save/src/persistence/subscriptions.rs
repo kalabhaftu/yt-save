@@ -491,6 +491,9 @@ impl Store {
                         }
                     }
                 }
+                super::playlist_snapshots::record_in_transaction(
+                    &transaction, &id, &title, &source, checked_at, &entries,
+                )?;
                 apply_pending_retention(&transaction, &id, retention_limit, checked_at)?;
                 transaction.commit()?;
                 Ok((inserted, auto_queued))

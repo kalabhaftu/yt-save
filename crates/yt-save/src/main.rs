@@ -31,6 +31,7 @@ mod scheduled_limits;
 #[cfg(windows)]
 mod single_instance;
 mod smart_preflight;
+mod smart_retry;
 #[cfg(windows)]
 mod window_activation;
 mod yt_dlp_update;

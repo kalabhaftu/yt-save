@@ -26,6 +26,7 @@ mod backup;
 mod clipboard_popup;
 #[cfg(windows)]
 mod cookie_login;
+mod diagnostics;
 mod library;
 mod local_convert;
 mod local_metadata;
@@ -58,7 +59,7 @@ use crate::{
     dependencies::DependencyPaths,
     engine::{
         DownloadEngine, DownloadOptions, EngineOutcome, JobSignal, PLAYLIST_PAGE_SIZE,
-        ProgressUpdate, is_retryable_engine_error,
+        ProgressUpdate, engine_failure_kind, engine_retry_after,
     },
     history::download_history_csv,
     model::{
@@ -835,6 +836,24 @@ async fn refresh_playlist_subscription_view(
         || "Destination: set when the first download is queued".to_owned(),
         |path| format!("Last destination: {path}"),
     );
+    let snapshot_summary = if selected_id.is_empty() {
+        String::new()
+    } else {
+        match store.latest_playlist_snapshot_difference(selected_id.clone()).await {
+            Ok(Some(diff)) => format!(
+                "Since previous check · Added {} · Removed {} · Unavailable {} · Restored {}",
+                diff.added.len(),
+                diff.removed.len(),
+                diff.unavailable.len(),
+                diff.restored.len()
+            ),
+            Ok(None) => "Snapshot history begins with the first saved check.".to_owned(),
+            Err(error) => {
+                warn!(%error, "Could not compare playlist snapshots");
+                "Snapshot comparison unavailable.".to_owned()
+            }
+        }
+    };
     let selected_count =
         i32::try_from(review_snapshot.selected_media_keys.len()).unwrap_or(i32::MAX);
     slint::invoke_from_event_loop(move || {
@@ -882,6 +901,7 @@ async fn refresh_playlist_subscription_view(
             window.set_selected_subscription_details(details.into());
             window.set_subscription_dashboard_summary(dashboard_summary.into());
             window.set_subscription_dashboard_destination(dashboard_destination.into());
+            window.set_subscription_snapshot_summary(snapshot_summary.into());
             window.set_subscription_selection_summary(summary.into());
             window.set_playlist_subscription_selected_count(selected_count);
         }
@@ -7139,6 +7159,56 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let diagnostic_paths = dependencies.clone();
+    let diagnostic_engine = engine.clone();
+    let diagnostic_window = window.as_weak();
+    let diagnostic_folder = paths.data_local.join("logs");
+    let diagnostic_handle = handle.clone();
+    window.on_diagnostics_requested(move || {
+        let mut paths = diagnostic_paths.clone();
+        paths.yt_dlp = diagnostic_engine.current_yt_dlp_path();
+        let weak = diagnostic_window.clone();
+        let folder = diagnostic_folder.clone();
+        if let Some(window) = weak.upgrade() {
+            window.set_diagnostics_report("Checking bundled tools...".into());
+        }
+        diagnostic_handle.spawn(async move {
+            let readiness = paths.preflight().await;
+            let report =
+                tokio::task::spawn_blocking(move || diagnostics::report(&readiness, &folder)).await;
+            let report =
+                report.unwrap_or_else(|_| "Diagnostics could not be collected.".to_owned());
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    window.set_diagnostics_report(report.into());
+                }
+            });
+        });
+    });
+    let diagnostic_export_events = events_tx.clone();
+    let diagnostic_export_handle = handle.clone();
+    window.on_diagnostics_export_requested(move |report| {
+        let events = diagnostic_export_events.clone();
+        let report = report.to_string();
+        diagnostic_export_handle.spawn(async move {
+            let result = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
+                let Some(path) = pick_diagnostics_export_path()? else {
+                    return Ok(None);
+                };
+                std::fs::write(&path, report).context("Write diagnostics report")?;
+                Ok(Some(path))
+            })
+            .await;
+            let message = match result {
+                Ok(Ok(Some(path))) => format!("Diagnostics exported to {}.", path.display()),
+                Ok(Ok(None)) => "Diagnostics export canceled.".to_owned(),
+                Ok(Err(error)) => format!("Could not export diagnostics: {error}"),
+                Err(error) => format!("Diagnostics export did not complete: {error}"),
+            };
+            let _ = events.send(UiEvent::Status(message));
+        });
+    });
+
     let log_folder = paths.data_local.join("logs");
     let log_events = events_tx.clone();
     let log_handle = handle.clone();
@@ -7857,6 +7927,64 @@ pub fn run() -> Result<()> {
                 {
                     window.set_verification_report(report.into());
                     window.set_verification_busy(false);
+                }
+            });
+        });
+    });
+
+    let transcript_preview_root = paths.data_local.join("cache").join("transcript-previews");
+    let startup_preview_root = transcript_preview_root.clone();
+    handle.spawn(async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            transcript::clean_preview_cache(&startup_preview_root)
+        })
+        .await;
+    });
+    let preview_store = store.clone();
+    let preview_window = window.as_weak();
+    let preview_events = events_tx.clone();
+    let preview_handle = handle.clone();
+    let preview_ffmpeg = dependencies.ffmpeg.clone();
+    window.on_transcript_preview_requested(move |id, timestamp| {
+        let id = id.to_string();
+        let timestamp = timestamp.to_string();
+        let store = preview_store.clone();
+        let weak = preview_window.clone();
+        let events = preview_events.clone();
+        let ffmpeg = preview_ffmpeg.clone();
+        let root = transcript_preview_root.clone();
+        if let Some(window) = weak.upgrade() {
+            window.set_transcript_busy(true);
+        }
+        preview_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id)
+                    .context("This library item no longer exists.")?;
+                let clip = transcript::preview_clip(&ffmpeg, &record, &timestamp, &root).await?;
+                tokio::task::spawn_blocking(move || open_file(&clip))
+                    .await
+                    .context("Join media player launch")??;
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            let text = match result {
+                Ok(()) => "Opened a 15-second local caption preview in the default media player."
+                    .to_owned(),
+                Err(error) => {
+                    error!(%error, "open transcript preview");
+                    format!("Could not open local preview: {error:#}")
+                }
+            };
+            let _ = events.send(UiEvent::Status(text));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade()
+                    && window.get_transcript_id().as_str() == id
+                {
+                    window.set_transcript_busy(false);
                 }
             });
         });
@@ -9095,6 +9223,24 @@ async fn run_download_job(
             .await
             .unwrap_or_else(|error| Err(format!("Could not check destination space: {error}")));
             if let Err(message) = space_check {
+                if crate::smart_retry::classify(&message)
+                    == crate::smart_retry::FailureKind::DiskFull
+                {
+                    active.updated_at = now();
+                    let reason = crate::smart_retry::FailureKind::DiskFull.guidance().to_owned();
+                    match store.pause_for_storage_error(active.clone(), reason.clone()).await {
+                        Ok(true) => {
+                            let _ = events.send(UiEvent::Refresh);
+                            let _ = events.send(UiEvent::Status(reason));
+                            return false;
+                        }
+                        Ok(false) => {
+                            finish_requested_stop(active, store, events).await;
+                            return false;
+                        }
+                        Err(error) => error!(%error, "pause download after disk preflight"),
+                    }
+                }
                 active.status = "Failed".to_owned();
                 active.error = Some(message.clone());
                 active.updated_at = now();
@@ -9452,9 +9598,12 @@ async fn finish_failed_job(record: DownloadRecord, store: &Store) -> Result<bool
     store.fail_stopping_download(record).await
 }
 
+#[cfg(test)]
 const AUTO_RETRY_BASE_DELAY_SECS: u64 = 15;
+#[cfg(test)]
 const AUTO_RETRY_MAX_DELAY_SECS: u64 = 4 * 60;
 
+#[cfg(test)]
 fn automatic_retry_delay_secs(attempts_already_scheduled: u32) -> u64 {
     let multiplier = 1_u64.checked_shl(attempts_already_scheduled.min(63)).unwrap_or(u64::MAX);
     AUTO_RETRY_BASE_DELAY_SECS.saturating_mul(multiplier).min(AUTO_RETRY_MAX_DELAY_SECS)
@@ -9465,10 +9614,24 @@ async fn schedule_automatic_retry(
     error: &anyhow::Error,
     store: &Store,
 ) -> Result<Option<String>> {
-    if !is_retryable_engine_error(error) {
-        return Ok(None);
+    let kind = engine_failure_kind(error);
+    if kind == crate::smart_retry::FailureKind::DiskFull {
+        record.updated_at = now();
+        let reason = kind.guidance().to_owned();
+        return Ok(store.pause_for_storage_error(record, reason.clone()).await?.then_some(reason));
     }
-    let delay_secs = automatic_retry_delay_secs(record.retry_attempts);
+    let max_attempts = store.load_auto_retry_attempts().await?.min(u32::MAX as usize) as u32;
+    let action = crate::smart_retry::recovery(
+        kind,
+        record.retry_attempts,
+        max_attempts,
+        engine_retry_after(error),
+    );
+    let delay_secs = match action {
+        crate::smart_retry::Recovery::RetryAfter(seconds)
+        | crate::smart_retry::Recovery::ReextractAfter(seconds) => seconds,
+        _ => return Ok(None),
+    };
     let retry_number = record.retry_attempts.saturating_add(1);
     record.status = "Waiting for retry".to_owned();
     record.error = Some(error.to_string());
@@ -9483,7 +9646,8 @@ async fn schedule_automatic_retry(
         return Ok(None);
     };
     Ok(Some(format!(
-        "Temporary issue. Retry {retry_number} of {max_attempts} is scheduled in {delay_secs} seconds."
+        "{} Retry {retry_number} of {max_attempts} is scheduled in {delay_secs} seconds.",
+        kind.guidance()
     )))
 }
 
@@ -10621,6 +10785,54 @@ fn pick_download_directory() -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     Ok(Some(PathBuf::from(OsString::from_wide(&selected_path[..length]))))
+}
+
+#[cfg(windows)]
+fn pick_diagnostics_export_path() -> Result<Option<PathBuf>> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        CommDlgExtendedError, GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+        OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let filter: Vec<u16> =
+        "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title: Vec<u16> = "Export local diagnostics".encode_utf16().chain(Some(0)).collect();
+    let default_extension: Vec<u16> = "txt".encode_utf16().chain(Some(0)).collect();
+    let mut file: Vec<u16> = "yt-save-diagnostics.txt".encode_utf16().chain(Some(0)).collect();
+    file.resize(32_768, 0);
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        lpstrFilter: filter.as_ptr(),
+        nFilterIndex: 1,
+        lpstrFile: file.as_mut_ptr(),
+        nMaxFile: file.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrDefExt: default_extension.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        if error == 0 {
+            return Ok(None);
+        }
+        anyhow::bail!("Windows save dialog error {error:#x}");
+    }
+    let length = file.iter().position(|unit| *unit == 0).unwrap_or(file.len());
+    if length == 0 {
+        return Ok(None);
+    }
+    let mut path = PathBuf::from(OsString::from_wide(&file[..length]));
+    if path.extension().is_none() {
+        path.set_extension("txt");
+    }
+    Ok(Some(path))
+}
+
+#[cfg(not(windows))]
+fn pick_diagnostics_export_path() -> Result<Option<PathBuf>> {
+    anyhow::bail!("The native diagnostics save dialog is available in Windows builds.")
 }
 
 #[cfg(windows)]

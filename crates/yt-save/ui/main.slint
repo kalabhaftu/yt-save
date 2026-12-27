@@ -178,6 +178,8 @@ export component MainWindow inherits Window {
     in-out property <bool> confirm-configuration-import: false;
     in-out property <bool> configuration-import-pending: false;
     in-out property <string> queue-summary: "No pending work";
+    in-out property <bool> diagnostics-visible: false;
+    in-out property <string> diagnostics-report: "";
     in-out property <string> download-health: "Checking download health…";
     in property <bool> can-pause-all: false;
     in property <bool> can-resume-all: false;
@@ -241,6 +243,7 @@ export component MainWindow inherits Window {
     in-out property <string> selected-subscription-title: "";
     in-out property <string> selected-subscription-details: "Choose a saved playlist to review its archive.";
     in-out property <string> subscription-dashboard-summary: "";
+    in-out property <string> subscription-snapshot-summary: "";
     in-out property <string> subscription-dashboard-destination: "";
     in-out property <string> subscription-selection-summary: "";
     in-out property <bool> subscription-checking: false;
@@ -260,6 +263,7 @@ export component MainWindow inherits Window {
     in-out property <string> transcript-title: "";
     in-out property <string> transcript-search: "";
     in-out property <string> transcript-preview: "";
+    in-out property <string> transcript-timestamp: "";
     in-out property <bool> transcript-timestamps: true;
     in-out property <bool> transcript-busy: false;
     in-out property <string> media-tags-id: "";
@@ -378,6 +382,8 @@ export component MainWindow inherits Window {
     callback open-download-folder();
     callback inspect-temporary-files-requested();
     callback open-application-logs();
+    callback diagnostics-requested();
+    callback diagnostics-export-requested(string);
     callback media-organization-changed(bool);
     callback group-downloads-by-site-changed(bool);
     callback filename-template-save-requested(string);
@@ -412,6 +418,7 @@ export component MainWindow inherits Window {
     callback transcript-open-requested(string);
     callback transcript-search-requested(string);
     callback transcript-export-requested(string, bool);
+    callback transcript-preview-requested(string, string);
     callback library-media-tags-open-requested(string);
     callback library-media-tags-save-requested(string, string, string, string, string, string, string, string);
     callback library-verify-requested(string);
@@ -1094,7 +1101,7 @@ export component MainWindow inherits Window {
                     }
 
                     if root.transcript-id != "" : Rectangle {
-                        height: 210px;
+                        height: 248px;
                         background: #151925;
                         border-radius: 10px;
                         VerticalLayout {
@@ -1126,6 +1133,17 @@ export component MainWindow inherits Window {
                                 }
                             }
                             TextEdit { text: root.transcript-preview; read-only: true; vertical-stretch: 1; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                LineEdit { text <=> root.transcript-timestamp; placeholder-text: "Caption time, e.g. 00:01:23.450"; horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: "Preview 15s";
+                                    button-height: 28px;
+                                    is-enabled: !root.transcript-busy && root.transcript-timestamp != "";
+                                    clicked => { root.transcript-preview-requested(root.transcript-id, root.transcript-timestamp); }
+                                }
+                            }
                         }
                     }
 
@@ -1277,6 +1295,7 @@ export component MainWindow inherits Window {
                                             root.transcript-id = entry.id;
                                             root.transcript-title = entry.title;
                                             root.transcript-search = "";
+                                            root.transcript-timestamp = "";
                                             root.transcript-preview = "Loading local captions…";
                                             root.transcript-busy = true;
                                             root.transcript-open-requested(entry.id);
@@ -1494,6 +1513,7 @@ export component MainWindow inherits Window {
                                 if root.selected-subscription-id != "" : VerticalLayout {
                                     spacing: 3px;
                                     Text { text: root.subscription-dashboard-summary; color: #b8c5dd; font-size: 11px; overflow: elide; }
+                                    Text { text: root.subscription-snapshot-summary; color: #a1a9bd; font-size: 10px; overflow: elide; }
                                     Text { text: root.subscription-dashboard-destination; color: #8c95ad; font-size: 10px; overflow: elide; }
                                 }
                                 HorizontalLayout {
@@ -1676,8 +1696,29 @@ export component MainWindow inherits Window {
                             clicked => { root.open-download-folder(); }
                         }
                         ActionButton {
+                            label: "Diagnostics";
+                            clicked => { root.diagnostics-visible = !root.diagnostics-visible; if root.diagnostics-visible { root.diagnostics-requested(); } }
+                        }
+                        ActionButton {
                             label: "Open logs";
                             clicked => { root.open-application-logs(); }
+                        }
+                    }
+
+                    if root.diagnostics-visible : Rectangle {
+                        height: 210px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                Text { text: "Local diagnostics"; color: #e4e6ef; font-weight: 600; horizontal-stretch: 1; vertical-alignment: center; }
+                                ActionButton { label: "Refresh"; button-height: 28px; clicked => { root.diagnostics-requested(); } }
+                                ActionButton { label: "Export report"; button-height: 28px; is-enabled: root.diagnostics-report != ""; clicked => { root.diagnostics-export-requested(root.diagnostics-report); } }
+                                ActionButton { label: "Close"; button-height: 28px; clicked => { root.diagnostics-visible = false; } }
+                            }
+                            TextEdit { text: root.diagnostics-report; read-only: true; vertical-stretch: 1; }
                         }
                     }
 

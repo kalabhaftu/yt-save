@@ -718,6 +718,27 @@ impl Store {
         .context("join database write")?
     }
 
+    /// Pause a stopped worker after a storage failure, unless the user already requested a stop.
+    pub async fn pause_for_storage_error(
+        &self,
+        record: DownloadRecord,
+        reason: String,
+    ) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let affected = connection.execute(
+                    "UPDATE downloads SET status = 'Paused', error = :reason,
+                         speed_bytes_per_second = NULL, eta_seconds = NULL, next_retry_at = NULL,
+                         updated_at = :updated
+                     WHERE id = :id AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
+                    named_params! { ":id": record.id, ":reason": reason, ":updated": record.updated_at },
+                )?;
+                Ok(affected == 1)
+            })
+        }).await.context("join storage pause write")?
+    }
+
     /// Completes an active pause after the yt-dlp process tree has stopped.
     pub async fn finish_paused_download(&self, record: DownloadRecord) -> Result<bool> {
         let downloaded_bytes = sqlite_integer(record.downloaded_bytes, "downloaded_bytes")?;

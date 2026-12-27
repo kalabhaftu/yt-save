@@ -2,6 +2,8 @@ use std::{
     fs,
     io::Read,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -24,6 +26,16 @@ pub(super) struct Transcript {
 }
 
 impl Transcript {
+    /// Resolve a timestamp to an actual caption start for local preview.
+    pub(super) fn cue_start(&self, timestamp: &str) -> Result<u64> {
+        let requested = parse_timestamp(timestamp.trim())
+            .context("Use HH:MM:SS.mmm from a caption timestamp.")?;
+        self.cues
+            .iter()
+            .find(|cue| cue.start_ms == requested)
+            .map(|cue| cue.start_ms)
+            .context("This timestamp does not match a caption in the local transcript.")
+    }
     pub(super) fn preview(&self, query: &str) -> String {
         let cues = if query.trim().is_empty() { self.cues.clone() } else { self.search(query) };
         let total = cues.len();
@@ -60,6 +72,165 @@ impl Transcript {
         }
         self.cues.iter().filter(|cue| cue.text.to_lowercase().contains(&query)).cloned().collect()
     }
+}
+
+const PREVIEW_MARKER: &str = "Yt Save transcript preview v1";
+const PREVIEW_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Remove only recognizable app-created preview files. Never recurse into arbitrary directories.
+pub(super) fn clean_preview_cache(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if uuid::Uuid::parse_str(name).is_err() || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let directory = entry.path();
+        let marker = directory.join("preview.marker");
+        if !fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            || fs::read_to_string(&marker).ok().as_deref() != Some(PREVIEW_MARKER)
+            || !fs::metadata(&marker)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|time| SystemTime::now().duration_since(time).ok())
+                .is_some_and(|age| age >= PREVIEW_MAX_AGE)
+        {
+            continue;
+        }
+        let _ = fs::remove_file(directory.join("preview.mp4"));
+        // Leave the marker in place if the player still holds the preview open.
+        if !directory.join("preview.mp4").exists() {
+            let _ = fs::remove_file(marker);
+            let _ = fs::remove_dir(directory);
+        }
+    }
+}
+
+/// Produce a short, local-only clip at a real caption start for the OS media player.
+pub(super) async fn preview_clip(
+    ffmpeg: &Path,
+    record: &DownloadRecord,
+    timestamp: &str,
+    root: &Path,
+) -> Result<PathBuf> {
+    use tokio::{io::AsyncReadExt, process::Command};
+    ensure!(record.status == "Completed", "Only completed items can be previewed.");
+    ensure!(
+        matches!(
+            record.download_mode,
+            DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+        ),
+        "This item has no associated media to preview."
+    );
+    ensure!(ffmpeg.is_file(), "Bundled FFmpeg is unavailable.");
+    ensure!(
+        record.download_mode != DownloadMode::SubtitlesOnly,
+        "This item has no associated media to preview."
+    );
+    let media = record.output_path.as_deref().context("This item has no local media file.")?;
+    let input = tokio::fs::canonicalize(media).await.context("Resolve local media")?;
+    ensure!(tokio::fs::metadata(&input).await?.is_file(), "The media is not a regular file.");
+    ensure!(
+        super::has_supported_media_extension(&input),
+        "The saved output is not a supported media file."
+    );
+    let record = record.clone();
+    let timestamp = timestamp.to_owned();
+    let start =
+        tokio::task::spawn_blocking(move || load_transcript(&record)?.cue_start(&timestamp))
+            .await
+            .context("Join caption timestamp lookup")??;
+    let root = root.to_owned();
+    let directory = tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        fs::create_dir_all(&root).context("Create transcript preview cache")?;
+        clean_preview_cache(&root);
+        let directory = root.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir(&directory).context("Reserve preview directory")?;
+        if let Err(error) = fs::write(directory.join("preview.marker"), PREVIEW_MARKER) {
+            let _ = fs::remove_dir(&directory);
+            return Err(error).context("Mark preview directory");
+        }
+        Ok(directory)
+    })
+    .await
+    .context("Join preview cache preparation")??;
+    let output = directory.join("preview.mp4");
+    let mut command = Command::new(ffmpeg);
+    command
+        .args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-n",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+        ])
+        .arg(format!("{}.{:03}", start / 1000, start % 1000))
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-t",
+            "15",
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-sn",
+            "-dn",
+            "-c:v",
+            "mpeg4",
+            "-q:v",
+            "5",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
+        ])
+        .arg(&output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
+    let result = async {
+        let mut child = command.spawn().context("Start bundled FFmpeg for transcript preview")?;
+        let stderr = child.stderr.take().context("Read FFmpeg preview errors")?;
+        let run = async {
+            let read = async {
+                let mut bytes = Vec::new();
+                stderr.take(65_537).read_to_end(&mut bytes).await?;
+                ensure!(bytes.len() <= 65_536, "FFmpeg preview error output exceeded the limit.");
+                Ok::<_, anyhow::Error>(())
+            };
+            let wait = async { Ok::<_, anyhow::Error>(child.wait().await?) };
+            let ((), status) = tokio::try_join!(read, wait)?;
+            ensure!(status.success(), "FFmpeg could not create the local preview.");
+            Ok::<_, anyhow::Error>(())
+        };
+        let result = tokio::time::timeout(Duration::from_secs(120), run)
+            .await
+            .context("Local preview creation timed out")
+            .and_then(|r| r);
+        if result.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        result?;
+        ensure!(tokio::fs::metadata(&output).await?.len() > 0, "The preview was empty.");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = result {
+        let _ = fs::remove_file(&output);
+        let _ = fs::remove_file(directory.join("preview.marker"));
+        let _ = fs::remove_dir(&directory);
+        return Err(error);
+    }
+    Ok(output)
 }
 
 /// Read only local SRT/VTT files associated with this library record.
@@ -285,6 +456,9 @@ mod tests {
         let transcript = Transcript { source_path: PathBuf::new(), cues };
         assert!(transcript.render(true).starts_with("[00:00:01.250] Hello"));
         assert_eq!(transcript.search("WELCOME").len(), 1);
+        assert_eq!(transcript.cue_start("00:00:01.250").unwrap(), 1250);
+        assert!(transcript.cue_start("00:00:01.251").is_err());
+        assert!(transcript.cue_start("not a timestamp").is_err());
         assert!(transcript.search("").is_empty());
         assert!(!transcript.render(false).contains("[00:"));
     }

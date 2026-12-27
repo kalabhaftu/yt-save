@@ -27,6 +27,12 @@ The native Windows app uses Slint, Tokio and SQLite. It supports yt-dlp extracto
 
 - Opt-in metadata embedding uses yt-dlp and FFmpeg, with source URL/description disclosure. Sidecar-only jobs ignore the preference. Windows destination preflight checks available space using reported item sizes and processing reserves. Unknown sizes receive a minimum-reserve check. Drive disappearance during an active download still requires recovery work.
 
+## Latest recovery and diagnostics slice
+
+- Integrated playlist snapshot comparisons in subscription checks, bounded smart retry classification and disk-full pauses, local transcript preview clips, and an exportable diagnostics report.
+- Release suite passed with 292 passed and 1 ignored; release Clippy passed. Snapshot API cleanup occurred during compilation, and the subsequent Clippy run checked the final registered code.
+- Windows playback, live error recovery and interactive export remain unverified. Diagnostics exclude raw log lines. Playlist history retains at most 20 versions of 10,000 entries each.
+
 ## Current development slice
 
 - Added queue health sampling, audio artwork embedding, an advisory preflight panel, named download sessions, and local metadata editing through a new verified copy.

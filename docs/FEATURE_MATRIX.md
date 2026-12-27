@@ -4,6 +4,12 @@
 
 | Feature | Behavior | Verification and limits |
 
+| Playlist snapshots | Successful subscription checks store ordered snapshots and show added, removed, unavailable and restored counts. | Stable identities preserve existing download state. History is bounded to 20 versions and 10,000 entries per version. Live subscription acceptance remains pending. |
+| Smart retry | Classifies downloader failures and applies bounded network, rate-limit and expired-link recovery. Disk-full jobs pause with guidance. | Typed errors retain classification without raw stderr. Retry limits remain in force; 403 alone does not trigger re-extraction. Windows failure recovery remains unverified. |
+| Transcript preview | A caption timestamp creates a short local FFmpeg clip and opens the associated player. | Only completed local media is accepted. Recognizable app cache entries older than 24 hours are cleaned on startup or preview. Windows player association remains unverified. |
+| Local diagnostics | Refresh and export application and dependency versions plus recent warning/error counts. | Raw logs, URLs and cookies are excluded. Windows export dialog acceptance remains pending. |
+
+
 | Download health | Queue reports observed throughput, stalled transfers, retry and processing counts, network state and unavailable tools. | Samples every 15 seconds and probes dependencies every minute. Stalls require 60 seconds of unchanged observed progress. Windows runtime acceptance remains pending. |
 | Download preflight | Check the analyzed source against current settings, local destination, dependency readiness and recorded duplicate identities. | Advisory only. File access checks do not establish Windows write ACLs. Playlist duplicates and final filenames are not checked when unknown. |
 | Download sessions | Save named settings and destinations, apply defaults, assign unassigned queued jobs, and view session jobs and counts. | SQLite fixtures cover membership and deletion. New jobs are assigned explicitly; removing a session retains jobs and files. Windows interaction remains pending. |

@@ -27,6 +27,7 @@ use crate::{
         normalize_download_speed_limit, normalize_subtitle_languages, time_range_seconds,
         validate_time_range, yt_dlp_output_template,
     },
+    smart_retry::{self, FailureKind},
 };
 
 const PROGRESS_PREFIX: &str = "__YT_SAVE_PROGRESS__";
@@ -42,18 +43,47 @@ const MAX_METADATA_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) const PLAYLIST_PAGE_SIZE: usize = 50;
 
 #[derive(Debug)]
-struct RetryableEngineError(String);
+struct EngineFailure {
+    kind: FailureKind,
+    retry_after: Option<u64>,
+    message: String,
+}
 
-impl std::fmt::Display for RetryableEngineError {
+impl std::fmt::Display for EngineFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
-impl std::error::Error for RetryableEngineError {}
+impl std::error::Error for EngineFailure {}
 
+pub(crate) fn engine_failure_kind(error: &anyhow::Error) -> FailureKind {
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<EngineFailure>() {
+            return failure.kind;
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::StorageFull
+        {
+            return FailureKind::DiskFull;
+        }
+    }
+    // Some failures originate in filesystem or dependency checks outside yt-dlp.
+    smart_retry::classify(&error.to_string())
+}
+
+pub(crate) fn engine_retry_after(error: &anyhow::Error) -> Option<u64> {
+    error.chain().find_map(|cause| {
+        cause.downcast_ref::<EngineFailure>().and_then(|failure| failure.retry_after)
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn is_retryable_engine_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| cause.downcast_ref::<RetryableEngineError>().is_some())
+    matches!(
+        engine_failure_kind(error),
+        FailureKind::Network | FailureKind::RateLimited | FailureKind::ExpiredMediaUrl
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -999,11 +1029,11 @@ impl DownloadEngine {
 
     fn yt_dlp_error(&self, value: &str) -> anyhow::Error {
         let message = readable_engine_error(value, self.dependencies.deno.is_file());
-        if is_transient_yt_dlp_error(value) {
-            anyhow::Error::new(RetryableEngineError(message))
-        } else {
-            anyhow::anyhow!(message)
-        }
+        anyhow::Error::new(EngineFailure {
+            kind: smart_retry::classify(value),
+            retry_after: smart_retry::retry_after_seconds(value),
+            message,
+        })
     }
 
     fn download_command(
@@ -1608,44 +1638,22 @@ fn parse_number<T: std::str::FromStr>(value: &str) -> Option<T> {
 #[cfg(test)]
 fn yt_dlp_error(value: &str) -> anyhow::Error {
     let message = readable_error(value);
-    if is_transient_yt_dlp_error(value) {
-        anyhow::Error::new(RetryableEngineError(message))
-    } else {
-        anyhow::anyhow!(message)
-    }
+    anyhow::Error::new(EngineFailure {
+        kind: smart_retry::classify(value),
+        retry_after: smart_retry::retry_after_seconds(value),
+        message,
+    })
 }
 
 fn is_transient_yt_dlp_error(value: &str) -> bool {
-    let message = value.to_ascii_lowercase();
-    message.contains("http error 408")
-        || message.contains("http error 429")
-        || message.contains("http error 5")
-        || message.contains("too many requests")
-        || message.contains("rate limit")
-        || message.contains("temporarily unavailable")
-        || message.contains("temporary failure")
-        || message.contains("timed out")
-        || message.contains("timeout")
-        || message.contains("connection reset")
-        || message.contains("connection refused")
-        || message.contains("connection aborted")
-        || message.contains("connection timed out")
-        || message.contains("connection was forcibly closed")
-        || message.contains("connection was closed")
-        || message.contains("winerror 10053")
-        || message.contains("winerror 10054")
-        || message.contains("winerror 10060")
-        || message.contains("winerror 10051")
-        || message.contains("remote end closed")
-        || message.contains("network is unreachable")
-        || message.contains("network unreachable")
-        || message.contains("temporary failure in name resolution")
-        || message.contains("getaddrinfo failed")
-        || message.contains("name or service not known")
-        || message.contains("could not resolve host")
+    matches!(smart_retry::classify(value), FailureKind::Network | FailureKind::RateLimited)
 }
 
 fn readable_error(value: &str) -> String {
+    let kind = smart_retry::classify(value);
+    if matches!(kind, FailureKind::DiskFull | FailureKind::ExpiredMediaUrl) {
+        return kind.guidance().to_owned();
+    }
     let message = value.to_ascii_lowercase();
     if is_transient_yt_dlp_error(value) {
         "A temporary network, server, or rate limit error interrupted this media request."

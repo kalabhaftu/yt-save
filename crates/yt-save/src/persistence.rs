@@ -32,6 +32,7 @@ mod downloads;
 mod inbox;
 mod media_archive;
 mod network_policy;
+mod playlist_snapshots;
 mod portable_config;
 mod queue_window;
 mod quiet_policy;
@@ -300,6 +301,7 @@ impl Store {
                     ON playlist_subscription_entries(subscription_id, state, available);",
             )?;
             download_sessions::initialize(connection)?;
+            playlist_snapshots::initialize(connection)?;
             let has_archive_chapter_paths = {
                 let mut statement = connection.prepare("PRAGMA table_info(media_archive)")?;
                 let columns = statement.query_map([], |row| row.get::<_, String>(1))?;

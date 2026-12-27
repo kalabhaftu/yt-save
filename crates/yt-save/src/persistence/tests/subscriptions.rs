@@ -39,6 +39,109 @@ async fn new_subscription_store() -> (PathBuf, Store) {
 }
 
 #[tokio::test]
+async fn subscription_preset_is_validated_persisted_and_protected_from_deletion() {
+    let (directory, store) = new_subscription_store().await;
+    assert_eq!(store.list_playlist_subscriptions().await.unwrap()[0].download_preset_name, None);
+    assert!(
+        store
+            .set_playlist_subscription_download_preset("sub-1".into(), Some("missing".into()))
+            .await
+            .is_err()
+    );
+    store
+        .save_named_download_preset(
+            "Audio".into(),
+            DownloadPresets::default(),
+            "en".into(),
+            SubtitleFormat::Vtt,
+            false,
+            directory.to_string_lossy().into_owned(),
+            DEFAULT_FILENAME_TEMPLATE.into(),
+            true,
+            false,
+            20,
+        )
+        .await
+        .unwrap();
+    store
+        .set_playlist_subscription_download_preset("sub-1".into(), Some("audio".into()))
+        .await
+        .unwrap();
+    let reopened = Store::open(directory.join("state.sqlite3")).unwrap();
+    assert_eq!(
+        reopened.list_playlist_subscriptions().await.unwrap()[0].download_preset_name.as_deref(),
+        Some("Audio")
+    );
+    assert!(reopened.delete_named_download_preset("audio".into(), 30).await.is_err());
+    reopened.set_playlist_subscription_download_preset("sub-1".into(), None).await.unwrap();
+    assert!(reopened.delete_named_download_preset("Audio".into(), 31).await.unwrap().is_empty());
+    assert!(
+        reopened.set_playlist_subscription_download_preset("missing".into(), None).await.is_err()
+    );
+    drop(reopened);
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn pending_retention_dismisses_old_reviews_without_forgetting_archive_keys() {
+    let (directory, store) = new_subscription_store().await;
+    let entry = |key: &str| {
+        subscription_entry(key, Some(key), &format!("https://example.test/{key}"), key, None, true)
+    };
+    store
+        .record_playlist_subscription_check(
+            "sub-1".into(),
+            "Title".into(),
+            "Source".into(),
+            20,
+            vec![entry("one"), entry("two")],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .set_playlist_subscription_pending_retention("sub-1".into(), Some(0), 21)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        store
+            .set_playlist_subscription_pending_retention("sub-1".into(), Some(1), 22)
+            .await
+            .unwrap(),
+        1
+    );
+    let entries = store.list_playlist_subscription_entries("sub-1".into()).await.unwrap();
+    assert_eq!(entries.iter().filter(|entry| entry.state == "new").count(), 1);
+    assert_eq!(entries.iter().filter(|entry| entry.state == "ignored").count(), 1);
+    let new_count = store
+        .record_playlist_subscription_check(
+            "sub-1".into(),
+            "Title".into(),
+            "Source".into(),
+            30,
+            vec![entry("one"), entry("two"), entry("three")],
+        )
+        .await
+        .unwrap();
+    assert_eq!(new_count, 1);
+    let reopened = Store::open(directory.join("state.sqlite3")).unwrap();
+    assert_eq!(
+        reopened.list_playlist_subscriptions().await.unwrap()[0].pending_retention_limit,
+        Some(1)
+    );
+    let entries = reopened.list_playlist_subscription_entries("sub-1".into()).await.unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.iter().filter(|entry| entry.state == "new").count(), 1);
+    assert_eq!(entries.iter().find(|entry| entry.media_key == "three").unwrap().state, "new");
+    reopened.set_playlist_subscription_pending_retention("sub-1".into(), None, 31).await.unwrap();
+    drop(reopened);
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn skipped_subscription_item_remains_ignored_after_queue_removal_and_recheck() {
     let (temp_dir, store) = new_subscription_store().await;
     let entry = subscription_entry(

@@ -495,7 +495,11 @@ impl FileCollisionPolicy {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadPresets {
     #[serde(default)]
+    pub split_chapters: bool,
+    #[serde(default)]
     pub embed_metadata: bool,
+    #[serde(default)]
+    pub embed_subtitles: bool,
     #[serde(default)]
     pub range_start_seconds: Option<f64>,
     #[serde(default)]
@@ -746,7 +750,9 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            split_chapters: false,
             embed_metadata: false,
+            embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
@@ -776,7 +782,9 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            split_chapters: false,
             embed_metadata: false,
+            embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
             video_codec: VideoCodecPreference::default(),
@@ -1155,7 +1163,11 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    pub split_chapters: bool,
+    /// Verified chapter output files, in playback order.
+    pub chapter_paths: Vec<String>,
     pub embed_metadata: bool,
+    pub embed_subtitles: bool,
     pub notes: String,
     pub tags: String,
     pub range_start_seconds: Option<f64>,
@@ -1240,7 +1252,10 @@ pub fn normalize_download_annotations(notes: &str, tags: &str) -> Result<(String
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            split_chapters: false,
+            chapter_paths: Vec::new(),
             embed_metadata: false,
+            embed_subtitles: false,
             notes: String::new(),
             tags: String::new(),
             range_start_seconds: None,

@@ -1,5 +1,17 @@
 # Feature verification matrix
 
+## Recent implementation
+
+| Feature | Behavior | Verification and limits |
+| --- | --- | --- |
+| Chapter splitting | Opt-in video and audio jobs use yt-dlp and FFmpeg to split chapters into a separate per-job, per-attempt folder. The worker checks reported chapter outputs and stores their paths. | Source coverage is present. Real chapter downloads and FFmpeg behavior need Windows acceptance. The original file is retained by yt-dlp. |
+| Subscription rules | Each subscription can use a saved download preset or current defaults. Optional pending-review retention marks older entries ignored and preserves archive keys and local files. | Persistence fixtures cover preset references and retention. Interactive and live synchronization acceptance remain pending. |
+| Daily queue window | Settings can restrict new job starts to a local-time window, including overnight. Running jobs may finish outside the window. | Boundary and persistence fixtures cover the policy. Windows clock-change and UI acceptance remain pending. |
+| Subtitle embedding | Video jobs can request subtitles using selected languages and format, with optional automatic captions. FFprobe checks for at least one embedded subtitle stream. | Release suite passed. Actual availability and container compatibility depend on the source and FFmpeg. Each requested language is not independently verified. |
+| Transcript export | Local SRT and VTT sidecars can be read for text export and search. | Source fixtures cover parsing. Embedded-only captions are not extracted. Windows dialog acceptance remains pending. |
+| Local file verification | Library Verify uses bundled FFprobe to report container, streams, duration and missing expected streams. | Bounded, read-only structure checks. This does not verify every frame or a remote checksum. |
+| Local trimming | Library Trim creates a new local file using FFmpeg stream copy, with start/end seconds and cancellation. | Release suite passed. Output must be a new file with the same extension. Keyframe alignment may affect cuts. Windows interactive acceptance remains pending. |
+
 Statuses describe evidence in the current repository. **Implemented, unverified** means code is present but a full runtime acceptance check has not yet passed.
 
 | Feature | UI | Backend | Persistence | Tests | Runtime verification / limit | Status |

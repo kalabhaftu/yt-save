@@ -135,6 +135,9 @@ export component MainWindow inherits Window {
     in-out property <bool> schedule-download: false;
     in-out property <string> schedule-local-time: "";
     in-out property <string> schedule-repeat: "Once";
+    in-out property <bool> queue-window-enabled: false;
+    in-out property <string> queue-window-start: "22:00";
+    in-out property <string> queue-window-end: "07:00";
     in-out property <bool> organize-media-folders: true;
     in-out property <bool> group-downloads-by-site: false;
     in-out property <string> audio-format: "original";
@@ -149,6 +152,8 @@ export component MainWindow inherits Window {
     in-out property <string> range-start: "";
     in-out property <string> range-end: "";
     in-out property <bool> embed-metadata: false;
+    in-out property <bool> embed-subtitles: false;
+    in-out property <bool> split-chapters: false;
     in-out property <string> status-message: "Paste a media URL to get started.";
     in-out property <bool> database-backup-in-progress: false;
     in-out property <bool> database-restore-pending: false;
@@ -179,6 +184,9 @@ export component MainWindow inherits Window {
     in-out property <bool> subscription-checking: false;
     in-out property <string> subscription-check-frequency: "Manual";
     in-out property <bool> subscription-auto-queue-new-entries: false;
+    in-out property <string> subscription-download-preset: "Current defaults";
+    in-out property <string> subscription-pending-retention: "Keep all";
+    in property <[string]> subscription-download-preset-choices: ["Current defaults"];
     in-out property <int> playlist-subscription-selected-count: 0;
     in-out property <string> library-search: "";
     in-out property <string> annotation-id: "";
@@ -186,6 +194,22 @@ export component MainWindow inherits Window {
     in-out property <string> annotation-notes: "";
     in-out property <string> annotation-tags: "";
     in-out property <bool> annotation-saving: false;
+    in-out property <string> transcript-id: "";
+    in-out property <string> transcript-title: "";
+    in-out property <string> transcript-search: "";
+    in-out property <string> transcript-preview: "";
+    in-out property <bool> transcript-timestamps: true;
+    in-out property <bool> transcript-busy: false;
+    in-out property <string> verification-id: "";
+    in-out property <string> verification-title: "";
+    in-out property <string> verification-report: "";
+    in-out property <bool> verification-busy: false;
+    in-out property <string> trim-id: "";
+    in-out property <string> trim-title: "";
+    in-out property <string> trim-start: "0";
+    in-out property <string> trim-end: "";
+    in-out property <string> trim-status: "";
+    in-out property <bool> trim-busy: false;
     in-out property <string> library-filter: "All files";
     in-out property <string> library-sort: "Newest first";
     in-out property <bool> clipboard-monitoring-enabled: false;
@@ -248,6 +272,8 @@ export component MainWindow inherits Window {
     callback playlist-subscription-check-requested(string);
     callback playlist-subscription-frequency-requested(string, string);
     callback playlist-subscription-auto-queue-requested(string, bool);
+    callback playlist-subscription-preset-requested(string, string);
+    callback playlist-subscription-retention-requested(string, string);
     callback playlist-subscription-delete-requested(string);
     callback playlist-subscription-entry-toggle-requested(string);
     callback playlist-subscription-queue-selected-requested();
@@ -272,6 +298,8 @@ export component MainWindow inherits Window {
     callback video-output-preferences-changed(string, string);
     callback time-range-save-requested(string, string);
     callback embed-metadata-changed(bool);
+    callback embed-subtitles-changed(bool);
+    callback split-chapters-changed(bool);
     callback choose-download-directory-requested();
     callback clear-completed-requested();
     callback pause-all-requested();
@@ -292,6 +320,12 @@ export component MainWindow inherits Window {
     callback library-view-requested(bool);
     callback library-refresh-requested();
     callback library-annotations-save-requested(string, string, string);
+    callback transcript-open-requested(string);
+    callback transcript-search-requested(string);
+    callback transcript-export-requested(string, bool);
+    callback library-verify-requested(string);
+    callback library-trim-requested(string, string, string);
+    callback library-trim-cancel-requested();
     callback cancel-download-requested(string);
     callback pause-download-requested(string);
     callback resume-download-requested(string);
@@ -301,6 +335,8 @@ export component MainWindow inherits Window {
     callback playlist-group-action-requested(string, string);
     callback download-priority-requested(string, int);
     callback max-concurrent-downloads-requested(string);
+    callback queue-window-save-requested(bool, string, string);
+    callback subtitle-preferences-changed(string, string, bool);
     callback max-concurrent-per-host-requested(string);
     callback concurrent-fragments-requested(string);
     callback download-presets-changed(bool, bool, bool, bool, bool, string, string, string, string);
@@ -366,6 +402,15 @@ export component MainWindow inherits Window {
         root.download-presets-changed(root.audio-only, root.video-only, root.subtitle-only, root.metadata-only, root.thumbnail-only, root.audio-format, root.audio-quality, root.video-quality, root.download-speed-limit);
     }
 
+    changed subtitle-languages => {
+        root.subtitle-preferences-changed(root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles);
+    }
+    changed subtitle-format => {
+        root.subtitle-preferences-changed(root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles);
+    }
+    changed include-auto-subtitles => {
+        root.subtitle-preferences-changed(root.subtitle-languages, root.subtitle-format, root.include-auto-subtitles);
+    }
     changed auto-retry-attempts => {
         root.auto-retry-attempts-requested(root.auto-retry-attempts);
     }
@@ -755,6 +800,96 @@ export component MainWindow inherits Window {
                         }
                     }
 
+                    if root.trim-id != "" : Rectangle {
+                        height: 136px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Trim local file · " + root.trim-title; color: #e4e6ef; font-size: 13px; font-weight: 600; overflow: elide; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                LineEdit { text <=> root.trim-start; placeholder-text: "Start seconds"; width: 110px; enabled: !root.trim-busy; }
+                                LineEdit { text <=> root.trim-end; placeholder-text: "End seconds"; width: 110px; enabled: !root.trim-busy; }
+                                ActionButton {
+                                    label: "Save trimmed copy";
+                                    is-enabled: !root.trim-busy;
+                                    clicked => {
+                                        root.trim-busy = true;
+                                        root.trim-status = "Choose a new output file…";
+                                        root.library-trim-requested(root.trim-id, root.trim-start, root.trim-end);
+                                    }
+                                }
+                                ActionButton {
+                                    label: root.trim-busy ? "Cancel" : "Close";
+                                    clicked => {
+                                        if root.trim-busy { root.library-trim-cancel-requested(); }
+                                        else { root.trim-id = ""; }
+                                    }
+                                }
+                            }
+                            Text { text: root.trim-status == "" ? "Seconds, up to 3 decimals. Stream-copy cuts may align to keyframes." : root.trim-status; color: #9aa2b8; font-size: 11px; overflow: elide; }
+                        }
+                    }
+
+                    if root.verification-id != "" : Rectangle {
+                        height: 190px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            HorizontalLayout {
+                                Text { text: "File verification · " + root.verification-title; color: #e4e6ef; font-size: 13px; font-weight: 600; overflow: elide; horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: "Close";
+                                    button-height: 30px;
+                                    is-enabled: !root.verification-busy;
+                                    clicked => { root.verification-id = ""; }
+                                }
+                            }
+                            TextEdit { text: root.verification-report; read-only: true; vertical-stretch: 1; }
+                        }
+                    }
+
+                    if root.transcript-id != "" : Rectangle {
+                        height: 210px;
+                        background: #151925;
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 12px;
+                            spacing: 6px;
+                            Text { text: "Transcript · " + root.transcript-title; color: #e4e6ef; font-size: 13px; font-weight: 600; overflow: elide; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                LineEdit { text <=> root.transcript-search; placeholder-text: "Search captions"; horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: "Search";
+                                    button-height: 30px;
+                                    is-enabled: !root.transcript-busy;
+                                    clicked => { root.transcript-search-requested(root.transcript-search); }
+                                }
+                                CheckBox { text: "Include timestamps"; checked <=> root.transcript-timestamps; }
+                                ActionButton {
+                                    label: "Export TXT";
+                                    button-height: 30px;
+                                    is-enabled: !root.transcript-busy;
+                                    clicked => { root.transcript-export-requested(root.transcript-id, root.transcript-timestamps); }
+                                }
+                                ActionButton {
+                                    label: "Close";
+                                    button-height: 30px;
+                                    is-enabled: !root.transcript-busy;
+                                    clicked => { root.transcript-id = ""; }
+                                }
+                            }
+                            TextEdit { text: root.transcript-preview; read-only: true; vertical-stretch: 1; }
+                        }
+                    }
+
                     if root.annotation-id != "" : Rectangle {
                         height: 164px;
                         background: #151925;
@@ -844,6 +979,46 @@ export component MainWindow inherits Window {
                                         button-height: 30px;
                                         button-min-width: 60px;
                                         clicked => { root.reveal-output-requested(entry.file-path); }
+                                    }
+                                    if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
+                                        label: "Trim";
+                                        button-height: 30px;
+                                        button-min-width: 54px;
+                                        is-enabled: !root.trim-busy;
+                                        clicked => {
+                                            root.trim-id = entry.id;
+                                            root.trim-title = entry.title;
+                                            root.trim-start = "0";
+                                            root.trim-end = "";
+                                            root.trim-status = "";
+                                        }
+                                    }
+                                    if entry.path-available && (entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
+                                        label: "Verify";
+                                        button-height: 30px;
+                                        button-min-width: 60px;
+                                        is-enabled: !root.verification-busy;
+                                        clicked => {
+                                            root.verification-id = entry.id;
+                                            root.verification-title = entry.title;
+                                            root.verification-report = "Reading local media with FFprobe…";
+                                            root.verification-busy = true;
+                                            root.library-verify-requested(entry.id);
+                                        }
+                                    }
+                                    if entry.path-available && (entry.kind == "Subtitles" || entry.kind == "Video" || entry.kind == "Audio") : ActionButton {
+                                        label: "Transcript";
+                                        button-height: 30px;
+                                        button-min-width: 84px;
+                                        is-enabled: !root.transcript-busy;
+                                        clicked => {
+                                            root.transcript-id = entry.id;
+                                            root.transcript-title = entry.title;
+                                            root.transcript-search = "";
+                                            root.transcript-preview = "Loading local captions…";
+                                            root.transcript-busy = true;
+                                            root.transcript-open-requested(entry.id);
+                                        }
                                     }
                                     if !entry.path-available : ActionButton {
                                         label: "Locate file";
@@ -956,12 +1131,48 @@ export component MainWindow inherits Window {
                                 font-weight: 600;
                             }
                             Text {
-                                text: "Uses the current New Download choices and save folder.";
+                                text: "Choose the download settings used for new entries.";
                                 color: #8c94aa;
                                 font-size: 11px;
                             }
                         }
                         Rectangle { horizontal-stretch: 1; background: transparent; }
+                        ComboBox {
+                            model: root.subscription-download-preset-choices;
+                            current-value <=> root.subscription-download-preset;
+                            enabled: root.selected-subscription-id != "" && !root.subscription-checking;
+                            width: 190px;
+                            height: 34px;
+                            selected(value) => {
+                                root.playlist-subscription-preset-requested(root.selected-subscription-id, value);
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 9px;
+                        Text {
+                            text: "Pending review retention";
+                            color: #dfe3ee;
+                            font-size: 12px;
+                            vertical-alignment: center;
+                        }
+                        ComboBox {
+                            model: ["Keep all", "Latest 50", "Latest 100", "Latest 500"];
+                            current-value <=> root.subscription-pending-retention;
+                            enabled: root.selected-subscription-id != "" && !root.subscription-checking;
+                            width: 140px;
+                            height: 34px;
+                            selected(value) => {
+                                root.playlist-subscription-retention-requested(root.selected-subscription-id, value);
+                            }
+                        }
+                        Text {
+                            text: "Older pending entries are marked ignored. Local files stay untouched.";
+                            color: #8c94aa;
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
                     }
 
                     HorizontalLayout {
@@ -1131,7 +1342,7 @@ export component MainWindow inherits Window {
                     }
 
                     Rectangle {
-                        height: 830px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
+                        height: 894px + (root.clipboard-candidate != "" ? 38px : 0px) + (root.subtitle-only ? 72px : 0px) + (root.schedule-download ? 76px : 0px) + (root.multiple-links-mode ? 100px : 0px);
                         background: #151925;
                         border-width: 1px;
                         border-color: #2a3043;
@@ -1568,6 +1779,26 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 height: 36px;
                                 spacing: 8px;
+                                Text { text: "Subtitles"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                CheckBox {
+                                    text: "Embed subtitles in video";
+                                    enabled: !root.audio-only && !root.subtitle-only && !root.metadata-only && !root.thumbnail-only;
+                                    checked: root.embed-subtitles;
+                                    toggled => {
+                                        root.embed-subtitles = self.checked;
+                                        root.embed-subtitles-changed(self.checked);
+                                    }
+                                }
+                            }
+                            if root.embed-subtitles && !root.audio-only && !root.subtitle-only && !root.metadata-only && !root.thumbnail-only : Text {
+                                text: "Selected captions are embedded using FFmpeg. The output container must support the subtitle format.";
+                                color: #727b92;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
                                 Text { text: "Metadata"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
                                 CheckBox {
                                     text: "Embed metadata in media";
@@ -1581,6 +1812,26 @@ export component MainWindow inherits Window {
                             }
                             Text {
                                 text: "FFmpeg may embed the source URL, description and chapters in video or audio files. Availability depends on the format.";
+                                color: #727b92;
+                                font-size: 10px;
+                                wrap: word-wrap;
+                            }
+                            HorizontalLayout {
+                                height: 36px;
+                                spacing: 8px;
+                                Text { text: "Chapters"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
+                                CheckBox {
+                                    text: "Split into chapter files";
+                                    enabled: !root.subtitle-only && !root.metadata-only && !root.thumbnail-only;
+                                    checked: root.split-chapters;
+                                    toggled => {
+                                        root.split-chapters = self.checked;
+                                        root.split-chapters-changed(self.checked);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "Saves separate files for source chapters when available. FFmpeg is required.";
                                 color: #727b92;
                                 font-size: 10px;
                                 wrap: word-wrap;
@@ -1938,7 +2189,7 @@ export component MainWindow inherits Window {
                                 Text { text: root.schedule-repeat == "Once" ? "No repeat" : "Next run is queued after a successful download"; color: #727b92; font-size: 10px; vertical-alignment: center; }
                                 Rectangle { horizontal-stretch: 1; }
                             }
-                            if root.subtitle-only : HorizontalLayout {
+                            if root.subtitle-only || (root.embed-subtitles && !root.audio-only && !root.metadata-only && !root.thumbnail-only) : HorizontalLayout {
                                 height: 30px;
                                 spacing: 8px;
                                 Text { text: "Languages"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
@@ -1968,7 +2219,7 @@ export component MainWindow inherits Window {
                                     clicked => { root.include-auto-subtitles = !root.include-auto-subtitles; }
                                 }
                             }
-                            if root.subtitle-only : HorizontalLayout {
+                            if root.subtitle-only || (root.embed-subtitles && !root.audio-only && !root.metadata-only && !root.thumbnail-only) : HorizontalLayout {
                                 height: 30px;
                                 spacing: 8px;
                                 Text { text: "Subtitle format"; color: #a9b0c4; font-size: 11px; width: 92px; vertical-alignment: center; }
@@ -2328,6 +2579,22 @@ export component MainWindow inherits Window {
                                 width: 64px;
                                 height: 32px;
                             }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 8px;
+                            CheckBox { text: "Daily start window"; checked <=> root.queue-window-enabled; }
+                            LineEdit { text <=> root.queue-window-start; width: 64px; enabled: root.queue-window-enabled; }
+                            Text { text: "to"; color: #a1a8bb; vertical-alignment: center; }
+                            LineEdit { text <=> root.queue-window-end; width: 64px; enabled: root.queue-window-enabled; }
+                            ActionButton {
+                                label: "Save window";
+                                button-height: 28px;
+                                button-min-width: 90px;
+                                clicked => { root.queue-window-save-requested(root.queue-window-enabled, root.queue-window-start, root.queue-window-end); }
+                            }
+                            Text { text: "Local time · running jobs finish"; color: #727b92; font-size: 10px; vertical-alignment: center; }
                             Rectangle { horizontal-stretch: 1; }
                         }
                         HorizontalLayout {

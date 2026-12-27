@@ -1,6 +1,91 @@
 use super::*;
 
+fn apply_pending_retention(
+    connection: &Connection,
+    subscription_id: &str,
+    limit: Option<u32>,
+    changed_at: i64,
+) -> Result<usize> {
+    let Some(limit) = limit else { return Ok(0) };
+    let ignored = connection.execute(
+        "UPDATE playlist_subscription_entries SET state = 'ignored', state_updated_at = :changed_at
+         WHERE subscription_id = :id AND state = 'new' AND media_key IN (
+             SELECT media_key FROM playlist_subscription_entries
+             WHERE subscription_id = :id AND state = 'new'
+             ORDER BY first_seen_at DESC, media_key ASC LIMIT -1 OFFSET :limit
+         )",
+        named_params! { ":id": subscription_id, ":limit": limit, ":changed_at": changed_at },
+    )?;
+    Ok(ignored)
+}
+
 impl Store {
+    /// Limits pending review entries to the most recently discovered ones. Older pending
+    /// entries are marked ignored, preserving their archive keys and all media files.
+    pub async fn set_playlist_subscription_pending_retention(
+        &self,
+        id: String,
+        limit: Option<u32>,
+        changed_at: i64,
+    ) -> Result<usize> {
+        anyhow::ensure!(
+            limit.is_none_or(|value| (1..=10_000).contains(&value)),
+            "Pending review retention must be unlimited or between 1 and 10000."
+        );
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection_mut(|connection| {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let updated = transaction.execute(
+                    "UPDATE playlist_subscriptions SET pending_retention_limit = :limit WHERE id = :id",
+                    named_params! { ":id": id, ":limit": limit },
+                )?;
+                anyhow::ensure!(updated == 1, "playlist subscription {id} does not exist");
+                let ignored = apply_pending_retention(&transaction, &id, limit, changed_at)?;
+                transaction.commit()?;
+                Ok(ignored)
+            })
+        })
+        .await
+        .context("join playlist subscription retention update")?
+    }
+
+    /// Selects a saved preset for future subscription downloads. `None` uses current defaults.
+    pub async fn set_playlist_subscription_download_preset(
+        &self,
+        id: String,
+        name: Option<String>,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection_mut(|connection| {
+                let transaction =
+                    connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let canonical_name = match name {
+                    Some(name) => {
+                        let presets = super::settings::read_saved_presets(&transaction)?;
+                        let preset = presets
+                            .iter()
+                            .find(|preset| preset.name.eq_ignore_ascii_case(name.trim()))
+                            .with_context(|| format!("download preset {name} does not exist"))?;
+                        Some(preset.name.clone())
+                    }
+                    None => None,
+                };
+                let updated = transaction.execute(
+                    "UPDATE playlist_subscriptions SET download_preset_name = :name WHERE id = :id",
+                    named_params! { ":id": id, ":name": canonical_name },
+                )?;
+                anyhow::ensure!(updated == 1, "playlist subscription {id} does not exist");
+                transaction.commit()?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join playlist subscription preset update")??;
+        Ok(())
+    }
+
     /// Adds a playlist to the check list with manual checks enabled by default.
     /// Both the id and URL must be unique.
     pub async fn create_playlist_subscription(
@@ -48,7 +133,8 @@ impl Store {
                             s.auto_queue_new_entries,
                             s.last_checked_at, s.last_check_error,
                             (SELECT count(*) FROM playlist_subscription_entries e
-                             WHERE e.subscription_id = s.id AND e.state = 'new')
+                             WHERE e.subscription_id = s.id AND e.state = 'new'),
+                            s.download_preset_name, s.pending_retention_limit
                      FROM playlist_subscriptions s
                      ORDER BY s.created_at DESC, s.id ASC",
                 )?;
@@ -65,6 +151,8 @@ impl Store {
                         last_checked_at: row.get(8)?,
                         last_check_error: row.get(9)?,
                         pending_count: row.get::<_, i64>(10)? as usize,
+                        download_preset_name: row.get(11)?,
+                        pending_retention_limit: row.get(12)?,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
@@ -153,7 +241,8 @@ impl Store {
                             s.auto_queue_new_entries,
                             s.last_checked_at, s.last_check_error,
                             (SELECT count(*) FROM playlist_subscription_entries e
-                             WHERE e.subscription_id = s.id AND e.state = 'new')
+                             WHERE e.subscription_id = s.id AND e.state = 'new'),
+                            s.download_preset_name, s.pending_retention_limit
                      FROM playlist_subscriptions s
                      WHERE s.check_interval_seconds > 0 AND s.next_check_at <= :now
                      ORDER BY s.next_check_at ASC, s.id ASC
@@ -174,6 +263,8 @@ impl Store {
                             last_checked_at: row.get(8)?,
                             last_check_error: row.get(9)?,
                             pending_count: row.get::<_, i64>(10)? as usize,
+                            download_preset_name: row.get(11)?,
+                            pending_retention_limit: row.get(12)?,
                         })
                     },
                 )?;
@@ -263,12 +354,12 @@ impl Store {
             store.with_connection_mut(|connection| {
                 let transaction =
                     connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let (interval_seconds, subscription_auto_queue_new_entries) = transaction
+                let (interval_seconds, subscription_auto_queue_new_entries, retention_limit) = transaction
                     .query_row(
-                        "SELECT check_interval_seconds, auto_queue_new_entries
+                        "SELECT check_interval_seconds, auto_queue_new_entries, pending_retention_limit
                          FROM playlist_subscriptions WHERE id = :id",
                         named_params! { ":id": id },
-                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)),
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, Option<u32>>(2)?)),
                     )
                     .optional()?
                     .with_context(|| format!("playlist subscription {id} does not exist"))?;
@@ -400,6 +491,7 @@ impl Store {
                         }
                     }
                 }
+                apply_pending_retention(&transaction, &id, retention_limit, checked_at)?;
                 transaction.commit()?;
                 Ok((inserted, auto_queued))
             })

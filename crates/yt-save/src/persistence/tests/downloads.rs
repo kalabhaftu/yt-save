@@ -123,6 +123,9 @@ async fn download_state_survives_reopening_the_database() {
     record.range_start_seconds = Some(1.25);
     record.range_end_seconds = Some(10.5);
     record.embed_metadata = true;
+    record.embed_subtitles = true;
+    record.split_chapters = true;
+    record.chapter_paths = vec!["chapter-1.mp4".to_owned(), "chapter-2.mp4".to_owned()];
     record.downloaded_bytes = Some(345);
     record.total_bytes = Some(1_000);
     record.eta_seconds = Some(12);
@@ -152,6 +155,9 @@ async fn download_state_survives_reopening_the_database() {
     assert_eq!(rows[0].range_start_seconds, Some(1.25));
     assert_eq!(rows[0].range_end_seconds, Some(10.5));
     assert!(rows[0].embed_metadata);
+    assert!(rows[0].embed_subtitles);
+    assert!(rows[0].split_chapters);
+    assert_eq!(rows[0].chapter_paths, ["chapter-1.mp4", "chapter-2.mp4"]);
     assert!(rows[0].queue_order > 0);
     assert_eq!(rows[0].priority, 0);
     std::fs::remove_dir_all(temp_dir).unwrap();

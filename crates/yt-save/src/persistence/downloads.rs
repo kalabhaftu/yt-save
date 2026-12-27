@@ -535,7 +535,8 @@ impl Store {
                          progress = :progress, downloaded_bytes = :downloaded,
                          total_bytes = :total, speed_bytes_per_second = :speed,
                          eta_seconds = :eta, output_path = :output, error = :error,
-                         updated_at = :updated, media_id = :media_id, media_identity = :media_identity
+                         updated_at = :updated, media_id = :media_id, media_identity = :media_identity,
+                         chapter_paths = :chapter_paths
                      WHERE id = :id
                        AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
                     named_params! {
@@ -553,6 +554,7 @@ impl Store {
                         ":updated": record.updated_at,
                         ":media_id": record.media_id,
                         ":media_identity": media_archive::media_identity(&record),
+                        ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
                     },
                 )?;
                 Ok(affected > 0)
@@ -625,6 +627,8 @@ impl Store {
                          progress = :progress, downloaded_bytes = :downloaded,
                          total_bytes = :total, speed_bytes_per_second = :speed,
                          eta_seconds = :eta, output_path = :output, error = :error,
+                         chapter_paths = :chapter_paths, media_id = :media_id,
+                         media_identity = :media_identity,
                          updated_at = :updated
                      WHERE id = :id
                        AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
@@ -640,6 +644,9 @@ impl Store {
                         ":eta": eta_seconds,
                         ":output": record.output_path,
                         ":error": record.error,
+                        ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
+                        ":media_id": record.media_id,
+                        ":media_identity": media_archive::media_identity(&record),
                         ":updated": record.updated_at,
                     },
                 )?;

@@ -227,6 +227,12 @@ impl Store {
                 presets.embed_metadata = setting_value(connection, "new_download_embed_metadata")?
                     .as_deref()
                     == Some("true");
+                presets.embed_subtitles =
+                    setting_value(connection, "new_download_embed_subtitles")?.as_deref()
+                        == Some("true");
+                presets.split_chapters = setting_value(connection, "new_download_split_chapters")?
+                    .as_deref()
+                    == Some("true");
                 presets.collision_policy = setting_value(connection, "download_collision_policy")?
                     .as_deref()
                     .and_then(FileCollisionPolicy::from_database_value)
@@ -261,6 +267,7 @@ impl Store {
         .context("join preset read")?
     }
 
+    #[cfg(test)]
     pub async fn load_collision_policy(&self) -> Result<FileCollisionPolicy> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -275,6 +282,7 @@ impl Store {
         .context("join collision policy read")?
     }
 
+    #[cfg(test)]
     pub async fn set_collision_policy(
         &self,
         policy: FileCollisionPolicy,
@@ -317,6 +325,7 @@ impl Store {
     }
 
     /// Adds or replaces a named snapshot without touching the user's default form choices.
+    #[allow(clippy::too_many_arguments)]
     pub async fn save_named_download_preset(
         &self,
         name: String,
@@ -390,17 +399,25 @@ impl Store {
     ) -> Result<Vec<NamedDownloadPreset>> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.with_connection(|connection| {
-                let mut saved = read_saved_presets(connection)?;
+            store.with_connection_mut(|connection| {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let in_use: bool = transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM playlist_subscriptions WHERE download_preset_name = :name COLLATE NOCASE)",
+                    named_params! { ":name": name },
+                    |row| row.get(0),
+                )?;
+                anyhow::ensure!(!in_use, "This preset is used by a subscription. Change its download preset first.");
+                let mut saved = read_saved_presets(&transaction)?;
                 saved.retain(|preset| !preset.name.eq_ignore_ascii_case(&name));
                 let value = serde_json::to_string(&saved).context("serialize saved presets")?;
-                connection.execute(
+                transaction.execute(
                     "INSERT INTO app_settings (key, value, updated_at)
                      VALUES ('saved_download_presets', :value, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at",
                     named_params! { ":value": value, ":updated": updated_at },
                 )?;
+                transaction.commit()?;
                 Ok(saved)
             })
         })
@@ -861,7 +878,9 @@ impl Store {
                         ('new_download_video_container', :video_container, :updated),
                         ('new_download_range_start', :range_start, :updated),
                         ('new_download_range_end', :range_end, :updated),
-                        ('new_download_embed_metadata', :embed_metadata, :updated)
+                        ('new_download_embed_subtitles', :embed_subtitles, :updated),
+                        ('new_download_embed_metadata', :embed_metadata, :updated),
+                        ('new_download_split_chapters', :split_chapters, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
                      WHERE app_settings.updated_at <= excluded.updated_at",
@@ -877,6 +896,8 @@ impl Store {
                         ":range_start": presets.range_start_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":embed_metadata": presets.embed_metadata.to_string(),
+                        ":embed_subtitles": presets.embed_subtitles.to_string(),
+                        ":split_chapters": presets.split_chapters.to_string(),
                         ":updated": updated_at,
                     },
                 )?;
@@ -916,7 +937,9 @@ impl Store {
     }
 }
 
-fn read_saved_presets(connection: &rusqlite::Connection) -> Result<Vec<NamedDownloadPreset>> {
+pub(super) fn read_saved_presets(
+    connection: &rusqlite::Connection,
+) -> Result<Vec<NamedDownloadPreset>> {
     let value = setting_value(connection, "saved_download_presets")?;
     match value {
         Some(value) => {

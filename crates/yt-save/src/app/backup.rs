@@ -462,7 +462,7 @@ fn window_owner_hwnd(window: &MainWindow) -> Option<isize> {
         .with_winit_window(|native_window| {
             let handle = native_window.window_handle().ok()?;
             match handle.as_raw() {
-                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as isize),
+                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
                 _ => None,
             }
         })

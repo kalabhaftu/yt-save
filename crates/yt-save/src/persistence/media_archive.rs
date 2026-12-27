@@ -27,6 +27,12 @@ pub(super) fn media_identity(record: &DownloadRecord) -> Option<String> {
 }
 
 fn media_variant(record: &DownloadRecord) -> String {
+    if record.split_chapters && record.download_mode != DownloadMode::SubtitlesOnly {
+        let mut unsplit = record.clone();
+        unsplit.split_chapters = false;
+        return serde_json::to_string(&(media_variant(&unsplit), "split_chapters"))
+            .expect("serialize chapter variant");
+    }
     let audio = (record.download_mode == DownloadMode::AudioOnly).then(|| {
         (record.audio_format.as_database_value(), record.audio_quality.as_database_value())
     });
@@ -93,6 +99,8 @@ impl Store {
         let Some(identity) = media_identity(record) else { return Ok(None) };
         let variant = media_variant(record);
         let exclude_id = record.id.clone();
+        let requires_chapters =
+            record.split_chapters && record.download_mode != DownloadMode::SubtitlesOnly;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
             store.with_connection(|connection| {
@@ -111,11 +119,16 @@ impl Store {
                         return Ok(Some(MediaDuplicate { download_id: id, status: existing.status }));
                     }
                 }
-                let archived: Option<(String, String)> = connection.query_row(
-                    "SELECT download_id, output_path FROM media_archive WHERE media_identity = ?1 AND variant = ?2",
-                    rusqlite::params![identity, variant], |row| Ok((row.get(0)?, row.get(1)?)),
+                let archived: Option<(String, String, String)> = connection.query_row(
+                    "SELECT download_id, output_path, chapter_paths FROM media_archive WHERE media_identity = ?1 AND variant = ?2",
+                    rusqlite::params![identity, variant], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 ).optional()?;
-                Ok(archived.filter(|(id, path)| id != &exclude_id && std::path::Path::new(path).is_file()).map(|(download_id, _)| MediaDuplicate {
+                Ok(archived.filter(|(id, path, chapters)| {
+                    let chapters = serde_json::from_str::<Vec<String>>(chapters).unwrap_or_default();
+                    id != &exclude_id && std::path::Path::new(path).is_file()
+                        && (!requires_chapters
+                            || (!chapters.is_empty() && chapters.iter().all(|path| std::path::Path::new(path).is_file())))
+                }).map(|(download_id, _, _)| MediaDuplicate {
                     download_id, status: "Completed".to_owned(),
                 }))
             })
@@ -132,12 +145,12 @@ pub(super) fn archive_completed_media(
         && !output_path.is_empty()
     {
         connection.execute(
-            "INSERT INTO media_archive (media_identity, variant, download_id, output_path, completed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO media_archive (media_identity, variant, download_id, output_path, completed_at, chapter_paths)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(media_identity, variant) DO UPDATE SET
                 download_id = excluded.download_id, output_path = excluded.output_path,
-                completed_at = excluded.completed_at",
-            rusqlite::params![identity, media_variant(record), record.id, output_path, record.updated_at],
+                completed_at = excluded.completed_at, chapter_paths = excluded.chapter_paths",
+            rusqlite::params![identity, media_variant(record), record.id, output_path, record.updated_at, serde_json::to_string(&record.chapter_paths)?],
         )?;
     }
     Ok(())

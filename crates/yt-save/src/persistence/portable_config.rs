@@ -14,12 +14,24 @@ struct PortableConfiguration {
     group_downloads_by_site: bool,
     skip_duplicate_media: bool,
     max_concurrent_downloads: usize,
+    #[serde(default)]
+    queue_window: crate::queue_window::QueueWindow,
+    #[serde(default = "default_subtitle_languages")]
+    subtitle_languages: String,
+    #[serde(default)]
+    subtitle_format: SubtitleFormat,
+    #[serde(default)]
+    include_auto_subtitles: bool,
     max_concurrent_per_host: usize,
     concurrent_fragments: usize,
     auto_retry_attempts: usize,
     close_to_tray: bool,
     minimize_to_tray: bool,
     preview_updates: bool,
+}
+
+fn default_subtitle_languages() -> String {
+    "en".to_owned()
 }
 
 impl PortableConfiguration {
@@ -31,6 +43,11 @@ impl PortableConfiguration {
         anyhow::ensure!(
             (1..=MAX_CONCURRENT_DOWNLOADS).contains(&self.max_concurrent_downloads),
             "invalid download concurrency"
+        );
+        anyhow::ensure!(self.queue_window.is_valid(), "invalid queue window");
+        anyhow::ensure!(
+            crate::model::normalize_subtitle_languages(&self.subtitle_languages).is_some(),
+            "invalid subtitle languages"
         );
         anyhow::ensure!(
             (1..=MAX_CONCURRENT_PER_HOST).contains(&self.max_concurrent_per_host),
@@ -75,6 +92,8 @@ impl Store {
     /// consent, subscriptions, history and authentication stay on this machine.
     pub async fn export_portable_configuration(&self) -> Result<String> {
         let tray = self.load_tray_preferences().await?;
+        let (subtitle_languages, subtitle_format, include_auto_subtitles) =
+            self.load_subtitle_preferences().await?;
         let config = PortableConfiguration {
             version: FORMAT_VERSION,
             downloads: self.load_download_presets().await?,
@@ -82,6 +101,10 @@ impl Store {
             group_downloads_by_site: self.load_group_downloads_by_site().await?,
             skip_duplicate_media: self.load_skip_duplicate_media().await?,
             max_concurrent_downloads: self.load_max_concurrent_downloads().await?,
+            queue_window: self.load_queue_window().await?,
+            subtitle_languages,
+            subtitle_format,
+            include_auto_subtitles,
             max_concurrent_per_host: self.load_max_concurrent_per_host().await?,
             concurrent_fragments: self.load_concurrent_fragments().await?,
             auto_retry_attempts: self.load_auto_retry_attempts().await?,
@@ -102,6 +125,8 @@ impl Store {
             store.with_connection_mut(|connection| {
                 let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let downloads = config.downloads;
+                let queue_window = serde_json::to_string(&config.queue_window)
+                    .context("serialize imported queue window")?;
                 let mut values = downloads.database_values().into_iter().collect::<Vec<_>>();
                 values.extend([
                     ("download_collision_policy", downloads.collision_policy.as_database_value().to_owned()),
@@ -110,10 +135,16 @@ impl Store {
                     ("new_download_range_start", downloads.range_start_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_range_end", downloads.range_end_seconds.map(|v| v.to_string()).unwrap_or_default()),
                     ("new_download_embed_metadata", downloads.embed_metadata.to_string()),
+                    ("new_download_embed_subtitles", downloads.embed_subtitles.to_string()),
+                    ("new_download_split_chapters", downloads.split_chapters.to_string()),
                     ("organize_media_folders", config.organize_media_folders.to_string()),
                     ("group_downloads_by_site", config.group_downloads_by_site.to_string()),
                     ("skip_duplicate_media", config.skip_duplicate_media.to_string()),
                     ("max_concurrent_downloads", config.max_concurrent_downloads.to_string()),
+                    ("queue_window", queue_window),
+                    ("new_download_subtitle_languages", config.subtitle_languages),
+                    ("new_download_subtitle_format", config.subtitle_format.as_database_value().to_owned()),
+                    ("new_download_auto_subtitles", config.include_auto_subtitles.to_string()),
                     ("max_concurrent_per_host", config.max_concurrent_per_host.to_string()),
                     ("concurrent_fragments", config.concurrent_fragments.to_string()),
                     ("auto_retry_attempts", config.auto_retry_attempts.to_string()),

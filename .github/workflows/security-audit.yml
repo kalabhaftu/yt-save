@@ -23,14 +23,15 @@ jobs:
         with:
           toolchain: stable
 
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-
-      - name: Audit Rust dependencies
-        run: cargo audit
-
       - name: Install cargo-deny
         run: cargo install cargo-deny --locked --version 0.20.2
+
+      - name: Audit Windows x64 Rust dependencies
+        # cargo-audit scans the entire lockfile, including Linux-only Slint
+        # dependencies. cargo-deny filters the dependency graph by target.
+        # Maintenance notices remain visible; vulnerabilities and unsoundness
+        # retain their default deny level.
+        run: cargo deny --locked --target x86_64-pc-windows-msvc check --warn unmaintained advisories
 
       - name: Check Rust dependency licenses and sources
         run: cargo deny --locked check licenses sources

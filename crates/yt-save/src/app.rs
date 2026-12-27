@@ -26,8 +26,11 @@ mod clipboard_popup;
 #[cfg(windows)]
 mod cookie_login;
 mod library;
+mod local_trim;
+mod media_tools;
 mod metadata_copy;
 mod organization;
+mod transcript;
 mod tray;
 #[cfg(test)]
 use library::scan_library_entries;
@@ -470,11 +473,18 @@ fn playlist_subscription_auto_queue_items(
             record.collision_policy = presets.collision_policy;
             record.video_codec = presets.video_codec;
             record.video_container = presets.video_container;
+            record.split_chapters = presets.split_chapters
+                && matches!(
+                    presets.mode,
+                    DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                );
             record.embed_metadata = presets.embed_metadata
                 && matches!(
                     presets.mode,
                     DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
                 );
+            record.embed_subtitles = presets.embed_subtitles
+                && matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
             record.range_start_seconds = presets.range_start_seconds;
             record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
@@ -488,6 +498,39 @@ fn playlist_subscription_auto_queue_items(
             PlaylistSubscriptionQueueItem { media_key: entry.media_key.clone(), record }
         })
         .collect()
+}
+
+const CURRENT_SUBSCRIPTION_PRESET: &str = "Current defaults";
+const SUBSCRIPTION_PRESET_PREFIX: &str = "Preset · ";
+
+fn subscription_preset_label(name: Option<&str>) -> String {
+    name.map_or_else(
+        || CURRENT_SUBSCRIPTION_PRESET.to_owned(),
+        |name| format!("{SUBSCRIPTION_PRESET_PREFIX}{name}"),
+    )
+}
+
+fn subscription_preset_choices(presets: &[NamedDownloadPreset]) -> ModelRc<SharedString> {
+    let mut choices = vec![SharedString::from(CURRENT_SUBSCRIPTION_PRESET)];
+    choices.extend(
+        presets
+            .iter()
+            .map(|preset| SharedString::from(subscription_preset_label(Some(&preset.name)))),
+    );
+    ModelRc::new(VecModel::from(choices))
+}
+
+async fn subscription_named_preset(
+    store: &Store,
+    subscription: &PlaylistSubscription,
+) -> Result<Option<NamedDownloadPreset>> {
+    let Some(name) = subscription.download_preset_name.as_deref() else {
+        return Ok(None);
+    };
+    let presets = store.load_saved_download_presets().await?;
+    presets.into_iter().find(|preset| preset.name == name).map(Some).with_context(|| {
+        format!("The subscription preset ‘{name}’ is unavailable. Choose another preset.")
+    })
 }
 
 fn playlist_subscription_check_status(result: PlaylistSubscriptionCheckResult) -> String {
@@ -697,6 +740,7 @@ async fn refresh_playlist_subscription_view(
     requested_id: Option<String>,
 ) -> Result<()> {
     let subscriptions = store.list_playlist_subscriptions().await?;
+    let saved_presets = store.load_saved_download_presets().await?;
     let current_id =
         review_state.lock().map(|review| review.subscription_id.clone()).unwrap_or_default();
     let selected_id = requested_id
@@ -772,6 +816,29 @@ async fn refresh_playlist_subscription_view(
                     .as_ref()
                     .is_some_and(|subscription| subscription.auto_queue_new_entries),
             );
+            window.set_subscription_download_preset_choices(subscription_preset_choices(
+                &saved_presets,
+            ));
+            window.set_subscription_download_preset(
+                subscription_preset_label(
+                    selected_subscription
+                        .as_ref()
+                        .and_then(|subscription| subscription.download_preset_name.as_deref()),
+                )
+                .into(),
+            );
+            window.set_subscription_pending_retention(
+                match selected_subscription
+                    .as_ref()
+                    .and_then(|subscription| subscription.pending_retention_limit)
+                {
+                    Some(50) => "Latest 50",
+                    Some(100) => "Latest 100",
+                    Some(500) => "Latest 500",
+                    _ => "Keep all",
+                }
+                .into(),
+            );
             window.set_selected_subscription_title(title.into());
             window.set_selected_subscription_details(details.into());
             window.set_subscription_selection_summary(summary.into());
@@ -808,9 +875,14 @@ async fn perform_playlist_subscription_check(
     let check_time = now();
     let mut auto_queue_skipped_for_individual_options = false;
     let queue_items = if subscription.auto_queue_new_entries {
-        let presets = *current_download_presets
-            .lock()
-            .map_err(|_| anyhow::anyhow!("current New Download choices are unavailable"))?;
+        let named_preset = subscription_named_preset(store, &subscription).await?;
+        let presets = if let Some(named) = named_preset.as_ref() {
+            named.presets
+        } else {
+            *current_download_presets
+                .lock()
+                .map_err(|_| anyhow::anyhow!("current New Download choices are unavailable"))?
+        };
         if presets.mode == DownloadMode::SubtitlesOnly
             || presets.range_start_seconds.is_some()
             || presets.range_end_seconds.is_some()
@@ -820,10 +892,21 @@ async fn perform_playlist_subscription_check(
         } else {
             let fallback_directory =
                 engine.default_output_directory().to_string_lossy().into_owned();
-            let configured_directory =
-                store.get_or_initialize_download_directory(fallback_directory).await?;
-            let organize_media_folders = store.load_organize_media_folders().await?;
-            let group_downloads_by_site = store.load_group_downloads_by_site().await?;
+            let configured_directory = if let Some(named) = named_preset.as_ref() {
+                named.download_directory.clone()
+            } else {
+                store.get_or_initialize_download_directory(fallback_directory).await?
+            };
+            let organize_media_folders =
+                match named_preset.as_ref().and_then(|p| p.organize_media_folders) {
+                    Some(value) => value,
+                    None => store.load_organize_media_folders().await?,
+                };
+            let group_downloads_by_site =
+                match named_preset.as_ref().and_then(|p| p.group_downloads_by_site) {
+                    Some(value) => value,
+                    None => store.load_group_downloads_by_site().await?,
+                };
             let configured_directory = organized_download_directory(
                 Path::new(&configured_directory),
                 presets.mode,
@@ -844,8 +927,11 @@ async fn perform_playlist_subscription_check(
             })
             .await
             .context("join playlist subscription destination creation")??;
-            let filename_template = store.load_filename_template().await?;
-            playlist_subscription_auto_queue_items(
+            let filename_template = match named_preset.as_ref() {
+                Some(named) => named.filename_template.clone(),
+                None => store.load_filename_template().await?,
+            };
+            let mut items = playlist_subscription_auto_queue_items(
                 &metadata.source,
                 &metadata.title,
                 &entries,
@@ -853,7 +939,22 @@ async fn perform_playlist_subscription_check(
                 &filename_template,
                 &directory.to_string_lossy(),
                 check_time,
-            )
+            );
+            let subtitle_settings = if let Some(named) = named_preset.as_ref() {
+                (
+                    named.subtitle_languages.clone(),
+                    named.subtitle_format,
+                    named.include_auto_subtitles,
+                )
+            } else {
+                store.load_subtitle_preferences().await?
+            };
+            for item in &mut items {
+                item.record.subtitle_languages.clone_from(&subtitle_settings.0);
+                item.record.subtitle_format = subtitle_settings.1;
+                item.record.include_auto_subtitles = subtitle_settings.2;
+            }
+            items
         }
     } else {
         Vec::new()
@@ -1118,6 +1219,9 @@ pub fn run() -> Result<()> {
     let saved_download_presets_state = Arc::new(Mutex::new(saved_download_presets.clone()));
     let applying_named_download_preset = Arc::new(AtomicBool::new(false));
     let max_concurrent_downloads = runtime.block_on(store.load_max_concurrent_downloads())?;
+    let queue_window = runtime.block_on(store.load_queue_window())?;
+    let (subtitle_languages, subtitle_format, include_auto_subtitles) =
+        runtime.block_on(store.load_subtitle_preferences())?;
     let max_concurrent_per_host = runtime.block_on(store.load_max_concurrent_per_host())?;
     let concurrent_fragments = runtime.block_on(store.load_concurrent_fragments())?;
     let auto_retry_attempts = runtime.block_on(store.load_auto_retry_attempts())?;
@@ -1163,6 +1267,8 @@ pub fn run() -> Result<()> {
     window.set_range_start(time_range_label(download_presets.range_start_seconds).into());
     window.set_range_end(time_range_label(download_presets.range_end_seconds).into());
     window.set_embed_metadata(download_presets.embed_metadata);
+    window.set_embed_subtitles(download_presets.embed_subtitles);
+    window.set_split_chapters(download_presets.split_chapters);
     window.set_skip_duplicate_media(runtime.block_on(store.load_skip_duplicate_media())?);
     window.set_organize_media_folders(organize_media_folders);
     window.set_group_downloads_by_site(group_downloads_by_site);
@@ -1175,6 +1281,12 @@ pub fn run() -> Result<()> {
     window.set_audio_quality(download_presets.audio_quality.as_database_value().into());
     window.set_video_quality(download_presets.video_quality.label().into());
     window.set_max_concurrent_downloads(max_concurrent_downloads.to_string().into());
+    window.set_queue_window_enabled(queue_window.enabled());
+    window.set_queue_window_start(queue_window.start().into());
+    window.set_queue_window_end(queue_window.end().into());
+    window.set_subtitle_languages(subtitle_languages.into());
+    window.set_subtitle_format(subtitle_format.as_database_value().into());
+    window.set_include_auto_subtitles(include_auto_subtitles);
     window.set_max_concurrent_per_host(max_concurrent_per_host.to_string().into());
     window.set_concurrent_fragments(concurrent_fragments.to_string().into());
     window.set_download_speed_limit(
@@ -3083,6 +3195,91 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let preset_subscription_store = store.clone();
+    let preset_subscription_review = playlist_subscription_review.clone();
+    let preset_subscription_window = window.as_weak();
+    let preset_subscription_events = events_tx.clone();
+    let preset_subscription_handle = handle.clone();
+    window.on_playlist_subscription_preset_requested(move |id, label| {
+        let id = id.to_string();
+        if id.is_empty() {
+            return;
+        }
+        let name = if label.as_str() == CURRENT_SUBSCRIPTION_PRESET {
+            None
+        } else if let Some(name) = label.strip_prefix(SUBSCRIPTION_PRESET_PREFIX) {
+            Some(name.to_owned())
+        } else {
+            return;
+        };
+        let store = preset_subscription_store.clone();
+        let review = preset_subscription_review.clone();
+        let weak_window = preset_subscription_window.clone();
+        let events = preset_subscription_events.clone();
+        preset_subscription_handle.spawn(async move {
+            match store.set_playlist_subscription_download_preset(id.clone(), name).await {
+                Ok(()) => {
+                    let _ = events
+                        .send(UiEvent::Status("Subscription download preset saved.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, subscription_id = %id, "save subscription download preset");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save the subscription preset: {error}"
+                    )));
+                }
+            }
+            if let Err(error) =
+                refresh_playlist_subscription_view(&store, &review, weak_window, Some(id)).await
+            {
+                error!(%error, "refresh subscription preset");
+            }
+        });
+    });
+
+    let retention_store = store.clone();
+    let retention_review = playlist_subscription_review.clone();
+    let retention_window = window.as_weak();
+    let retention_events = events_tx.clone();
+    let retention_handle = handle.clone();
+    window.on_playlist_subscription_retention_requested(move |id, label| {
+        let limit = match label.as_str() {
+            "Keep all" => None,
+            "Latest 50" => Some(50),
+            "Latest 100" => Some(100),
+            "Latest 500" => Some(500),
+            _ => return,
+        };
+        let id = id.to_string();
+        if id.is_empty() {
+            return;
+        }
+        let store = retention_store.clone();
+        let review = retention_review.clone();
+        let weak_window = retention_window.clone();
+        let events = retention_events.clone();
+        retention_handle.spawn(async move {
+            match store.set_playlist_subscription_pending_retention(id.clone(), limit, now()).await
+            {
+                Ok(count) => {
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Retention saved. {count} older pending entries marked ignored."
+                    )));
+                }
+                Err(error) => {
+                    error!(%error, subscription_id = %id, "save subscription retention");
+                    let _ =
+                        events.send(UiEvent::Status(format!("Could not save retention: {error}")));
+                }
+            }
+            if let Err(error) =
+                refresh_playlist_subscription_view(&store, &review, weak_window, Some(id)).await
+            {
+                error!(%error, "refresh subscription retention");
+            }
+        });
+    });
+
     let auto_queue_subscription_store = store.clone();
     let auto_queue_subscription_review = playlist_subscription_review.clone();
     let auto_queue_subscription_window = window.as_weak();
@@ -3255,10 +3452,6 @@ pub fn run() -> Result<()> {
     let queue_subscription_dispatch_gate = update_dispatch_gate.clone();
     let queue_subscription_shutdown = shutdown_started.clone();
     window.on_playlist_subscription_queue_selected_requested(move || {
-        if !time_range_is_applied(&queue_subscription_window, &queue_subscription_presets) {
-            let _ = queue_subscription_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
-            return;
-        }
         if queue_subscription_shutdown.load(Ordering::Acquire) {
             let _ = queue_subscription_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -3271,6 +3464,12 @@ pub fn run() -> Result<()> {
         let Some(subscription) = snapshot.subscription.clone() else {
             return;
         };
+        if subscription.download_preset_name.is_none()
+            && !time_range_is_applied(&queue_subscription_window, &queue_subscription_presets)
+        {
+            let _ = queue_subscription_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
+            return;
+        }
         let selected_entries = snapshot
             .entries
             .iter()
@@ -3326,7 +3525,7 @@ pub fn run() -> Result<()> {
             window.get_schedule_local_time().to_string(),
             window.get_schedule_repeat().to_string(),
         );
-        if subtitle_only {
+        if subtitle_only && subscription.download_preset_name.is_none() {
             let _ = queue_subscription_events.send(UiEvent::Status(
                 "Subtitle-only playlist batches are not available yet. Choose Video + audio, Video only, or Audio only."
                     .to_owned(),
@@ -3346,6 +3545,11 @@ pub fn run() -> Result<()> {
         };
         let schedule_repeat_interval_seconds = scheduled_at
             .and_then(|_| schedule_repeat_interval_from_label(&schedule_repeat_label));
+        let current_subtitle_settings = (
+            window.get_subtitle_languages().to_string(),
+            SubtitleFormat::from_database_value(window.get_subtitle_format().as_str()).unwrap_or_default(),
+            window.get_include_auto_subtitles(),
+        );
         let mut presets = DownloadPresets::from_ui_values(
             audio_only,
             video_only,
@@ -3359,10 +3563,14 @@ pub fn run() -> Result<()> {
             presets.video_codec = current.video_codec;
             presets.video_container = current.video_container;
             presets.embed_metadata = current.embed_metadata;
+            presets.embed_subtitles = current.embed_subtitles;
+            presets.split_chapters = current.split_chapters;
             presets.range_start_seconds = current.range_start_seconds;
             presets.range_end_seconds = current.range_end_seconds;
         }
-        if presets.range_start_seconds.is_some() || presets.range_end_seconds.is_some() {
+        if subscription.download_preset_name.is_none()
+            && (presets.range_start_seconds.is_some() || presets.range_end_seconds.is_some())
+        {
             let _ = queue_subscription_events.send(UiEvent::Status("Clear the time range before queueing playlist entries.".to_owned()));
             return;
         }
@@ -3371,7 +3579,13 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             presets.mode = DownloadMode::ThumbnailOnly;
         }
+        presets.embed_subtitles &= matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
         presets.embed_metadata &= matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        presets.split_chapters &= matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        if presets.split_chapters && (presets.range_start_seconds.is_some() || presets.range_end_seconds.is_some()) {
+            let _ = queue_subscription_events.send(UiEvent::Status("Clear the time range before splitting chapters.".to_owned()));
+            return;
+        }
         let store = queue_subscription_store.clone();
         let review = queue_subscription_review.clone();
         let weak_window = queue_subscription_window.clone();
@@ -3381,6 +3595,35 @@ pub fn run() -> Result<()> {
         let dispatch_gate = queue_subscription_dispatch_gate.clone();
         let shutdown = queue_subscription_shutdown.clone();
         handle.spawn(async move {
+            let named = match subscription_named_preset(&store, &subscription).await {
+                Ok(named) => named,
+                Err(error) => {
+                    let _ = events.send(UiEvent::Status(error.to_string()));
+                    return;
+                }
+            };
+            let (presets, filename_template, directory, organize_media_folders, group_downloads_by_site, subtitle_settings) =
+                if let Some(named) = named {
+                    (
+                        named.presets,
+                        named.filename_template,
+                        named.download_directory,
+                        named.organize_media_folders.unwrap_or(organize_media_folders),
+                        named.group_downloads_by_site.unwrap_or(group_downloads_by_site),
+                        (named.subtitle_languages, named.subtitle_format, named.include_auto_subtitles),
+                    )
+                } else {
+                    (presets, filename_template, directory, organize_media_folders, group_downloads_by_site, current_subtitle_settings)
+                };
+            if presets.mode == DownloadMode::SubtitlesOnly
+                || presets.range_start_seconds.is_some()
+                || presets.range_end_seconds.is_some()
+            {
+                let _ = events.send(UiEvent::Status(
+                    "Choose a preset without subtitle-only mode or a time range for playlist entries.".to_owned(),
+                ));
+                return;
+            }
             let playlist_title = subscription.title.clone();
             let subscription_id = subscription.id.clone();
             let subscription_url = subscription.url.clone();
@@ -3433,6 +3676,12 @@ pub fn run() -> Result<()> {
                     record.video_codec = presets.video_codec;
                     record.video_container = presets.video_container;
                     record.embed_metadata = presets.embed_metadata;
+                    record.embed_subtitles = presets.embed_subtitles
+                        && matches!(presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
+                    record.subtitle_languages = subtitle_settings.0.clone();
+                    record.subtitle_format = subtitle_settings.1;
+                    record.include_auto_subtitles = subtitle_settings.2;
+                    record.split_chapters = presets.split_chapters;
                     record.range_start_seconds = presets.range_start_seconds;
                     record.range_end_seconds = presets.range_end_seconds;
             record.download_mode = presets.mode;
@@ -3606,7 +3855,8 @@ pub fn run() -> Result<()> {
         };
         let schedule_repeat_interval_seconds = scheduled_at
             .and_then(|_| schedule_repeat_interval_from_label(&schedule_repeat_label));
-        let normalized_subtitle_languages = if subtitle_only {
+        let embed_subtitles = enqueue_presets.lock().is_ok_and(|p| p.embed_subtitles) && !audio_only && !metadata_only && !thumbnail_only && !subtitle_only;
+        let normalized_subtitle_languages = if subtitle_only || embed_subtitles {
             match normalize_subtitle_languages(&selected_subtitle_languages) {
                 Some(languages) => languages,
                 None => {
@@ -3644,6 +3894,8 @@ pub fn run() -> Result<()> {
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.embed_metadata = current.embed_metadata;
+            download_presets.embed_subtitles = current.embed_subtitles;
+            download_presets.split_chapters = current.split_chapters;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -3654,7 +3906,13 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_subtitles &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
         download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        download_presets.split_chapters &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        if download_presets.split_chapters && (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some()) {
+            let _ = queue_events.send(UiEvent::Status("Clear the time range before splitting chapters.".to_owned()));
+            return;
+        }
         if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
             && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
         {
@@ -3665,6 +3923,8 @@ pub fn run() -> Result<()> {
         record.video_codec = download_presets.video_codec;
         record.video_container = download_presets.video_container;
         record.embed_metadata = download_presets.embed_metadata;
+        record.embed_subtitles = download_presets.embed_subtitles;
+        record.split_chapters = download_presets.split_chapters;
         record.range_start_seconds = download_presets.range_start_seconds;
         record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
@@ -3936,7 +4196,8 @@ pub fn run() -> Result<()> {
         };
         let schedule_repeat_interval_seconds = scheduled_at
             .and_then(|_| schedule_repeat_interval_from_label(&schedule_repeat_label));
-        let normalized_subtitle_languages = if subtitle_only {
+        let embed_subtitles = batch_presets.lock().is_ok_and(|p| p.embed_subtitles) && !audio_only && !metadata_only && !thumbnail_only && !subtitle_only;
+        let normalized_subtitle_languages = if subtitle_only || embed_subtitles {
             match normalize_subtitle_languages(&selected_subtitle_languages) {
                 Some(languages) => languages,
                 None => {
@@ -3963,6 +4224,8 @@ pub fn run() -> Result<()> {
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.embed_metadata = current.embed_metadata;
+            download_presets.embed_subtitles = current.embed_subtitles;
+            download_presets.split_chapters = current.split_chapters;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -3973,7 +4236,13 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_subtitles &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
         download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        download_presets.split_chapters &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        if download_presets.split_chapters && (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some()) {
+            let _ = batch_events.send(UiEvent::Status("Clear the time range before splitting chapters.".to_owned()));
+            return;
+        }
         if (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some())
             && !matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly)
         {
@@ -4379,6 +4648,9 @@ pub fn run() -> Result<()> {
             video_only,
             metadata_only,
             thumbnail_only,
+            subtitle_languages,
+            subtitle_format,
+            include_auto_subtitles,
             selected_format,
             selected_quality,
             selected_video_quality,
@@ -4398,6 +4670,9 @@ pub fn run() -> Result<()> {
                 window.get_video_only(),
                 window.get_metadata_only(),
                 window.get_thumbnail_only(),
+                window.get_subtitle_languages().to_string(),
+                window.get_subtitle_format().to_string(),
+                window.get_include_auto_subtitles(),
                 window.get_audio_format().to_string(),
                 window.get_audio_quality().to_string(),
                 window.get_video_quality().to_string(),
@@ -4436,6 +4711,8 @@ pub fn run() -> Result<()> {
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.embed_metadata = current.embed_metadata;
+            download_presets.embed_subtitles = current.embed_subtitles;
+            download_presets.split_chapters = current.split_chapters;
             download_presets.range_start_seconds = current.range_start_seconds;
             download_presets.range_end_seconds = current.range_end_seconds;
         }
@@ -4448,7 +4725,25 @@ pub fn run() -> Result<()> {
         } else if thumbnail_only {
             download_presets.mode = DownloadMode::ThumbnailOnly;
         }
+        download_presets.embed_subtitles &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly);
+        let subtitle_languages = if download_presets.embed_subtitles {
+            match normalize_subtitle_languages(&subtitle_languages) {
+                Some(languages) => languages,
+                None => {
+                    let _ = selected_queue_events.send(UiEvent::Status("Enter valid subtitle language codes, such as en or en,fr.".to_owned()));
+                    return;
+                }
+            }
+        } else {
+            "en".to_owned()
+        };
+        let subtitle_format = SubtitleFormat::from_database_value(&subtitle_format).unwrap_or_default();
         download_presets.embed_metadata &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        download_presets.split_chapters &= matches!(download_presets.mode, DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly);
+        if download_presets.split_chapters && (download_presets.range_start_seconds.is_some() || download_presets.range_end_seconds.is_some()) {
+            let _ = selected_queue_events.send(UiEvent::Status("Clear the time range before splitting chapters.".to_owned()));
+            return;
+        }
         let filename_template = match selected_filename_template_state.lock() {
             Ok(template) => template.clone(),
             Err(_) => {
@@ -4516,7 +4811,12 @@ pub fn run() -> Result<()> {
                 record.collision_policy = download_presets.collision_policy;
                 record.video_codec = download_presets.video_codec;
                 record.video_container = download_presets.video_container;
+                record.subtitle_languages = subtitle_languages.clone();
+                record.subtitle_format = subtitle_format;
+                record.include_auto_subtitles = include_auto_subtitles;
                 record.embed_metadata = download_presets.embed_metadata;
+        record.embed_subtitles = download_presets.embed_subtitles;
+        record.split_chapters = download_presets.split_chapters;
                 record.range_start_seconds = download_presets.range_start_seconds;
                 record.range_end_seconds = download_presets.range_end_seconds;
         record.download_mode = download_presets.mode;
@@ -4702,6 +5002,68 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let subtitle_preferences_store = store.clone();
+    let subtitle_preferences_events = events_tx.clone();
+    let subtitle_preferences_handle = handle.clone();
+    let subtitle_preferences_generation = Arc::new(AtomicU64::new(0));
+    let subtitle_preferences_lock = Arc::new(AsyncMutex::new(()));
+    window.on_subtitle_preferences_changed(move |languages, format, include_auto| {
+        let generation_state = subtitle_preferences_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(languages) = normalize_subtitle_languages(languages.as_str()) else {
+            return;
+        };
+        let Some(format) = SubtitleFormat::from_database_value(format.as_str()) else {
+            return;
+        };
+        let store = subtitle_preferences_store.clone();
+        let events = subtitle_preferences_events.clone();
+        let write_lock = subtitle_preferences_lock.clone();
+        subtitle_preferences_handle.spawn(async move {
+            let _guard = write_lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) =
+                store.set_subtitle_preferences(languages, format, include_auto, now()).await
+            {
+                error!(%error, "save subtitle preferences");
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not save subtitle preferences: {error}")));
+            }
+        });
+    });
+
+    let queue_window_store = store.clone();
+    let queue_window_events = events_tx.clone();
+    let queue_window_wake = queue_wake.clone();
+    let queue_window_handle = handle.clone();
+    window.on_queue_window_save_requested(move |enabled, start, end| {
+        let policy = match crate::queue_window::QueueWindow::from_inputs(enabled, &start, &end) {
+            Ok(policy) => policy,
+            Err(message) => {
+                let _ = queue_window_events.send(UiEvent::Status(message));
+                return;
+            }
+        };
+        let store = queue_window_store.clone();
+        let events = queue_window_events.clone();
+        let wake = queue_window_wake.clone();
+        queue_window_handle.spawn(async move {
+            match store.set_queue_window(policy, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Daily queue window saved.".to_owned()));
+                    wake.notify_one();
+                }
+                Err(error) => {
+                    error!(%error, "save daily queue window");
+                    let _ = events
+                        .send(UiEvent::Status(format!("Could not save queue window: {error}")));
+                }
+            }
+        });
+    });
+
     let concurrency_store = store.clone();
     let concurrency_events = events_tx.clone();
     let concurrency_wake = queue_wake.clone();
@@ -4875,6 +5237,40 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let subtitle_state = presets_state.clone();
+    let subtitle_generation = presets_generation.clone();
+    let subtitle_lock = presets_write_lock.clone();
+    let subtitle_store = presets_store.clone();
+    let subtitle_events = presets_events.clone();
+    let subtitle_handle = presets_handle.clone();
+    window.on_embed_subtitles_changed(move |enabled| {
+        let current = match subtitle_state.lock() {
+            Ok(mut current) => {
+                current.embed_subtitles = enabled;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
+        };
+        let generation_state = subtitle_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = subtitle_lock.clone();
+        let store = subtitle_store.clone();
+        let events = subtitle_events.clone();
+        subtitle_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save embedded subtitle preference");
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not save subtitle preference: {error}")));
+            }
+        });
+    });
     let metadata_state = presets_state.clone();
     let metadata_generation = presets_generation.clone();
     let metadata_lock = presets_write_lock.clone();
@@ -4906,6 +5302,41 @@ pub fn run() -> Result<()> {
                 error!(%error, "save embedded metadata preference");
                 let _ = events
                     .send(UiEvent::Status(format!("Could not save metadata preference: {error}")));
+            }
+        });
+    });
+    let split_state = presets_state.clone();
+    let split_generation = presets_generation.clone();
+    let split_lock = presets_write_lock.clone();
+    let split_store = presets_store.clone();
+    let split_events = presets_events.clone();
+    let split_handle = presets_handle.clone();
+    window.on_split_chapters_changed(move |enabled| {
+        let current = match split_state.lock() {
+            Ok(mut current) => {
+                current.split_chapters = enabled;
+                *current
+            }
+            Err(_) => {
+                error!("current New Download choices are unavailable");
+                return;
+            }
+        };
+        let generation = split_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let generation_state = split_generation.clone();
+        let lock = split_lock.clone();
+        let store = split_store.clone();
+        let events = split_events.clone();
+        split_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save chapter splitting preference");
+                let _ = events.send(UiEvent::Status(format!(
+                    "Could not save chapter splitting preference: {error}"
+                )));
             }
         });
     });
@@ -5088,6 +5519,8 @@ pub fn run() -> Result<()> {
                     presets.range_start_seconds = current.range_start_seconds;
                     presets.range_end_seconds = current.range_end_seconds;
                     presets.embed_metadata = current.embed_metadata;
+            presets.embed_subtitles = current.embed_subtitles;
+            presets.split_chapters = current.split_chapters;
                     *current = presets;
                 }
                 Err(_) => {
@@ -5383,6 +5816,8 @@ pub fn run() -> Result<()> {
         window.set_range_start(time_range_label(preset.presets.range_start_seconds).into());
         window.set_range_end(time_range_label(preset.presets.range_end_seconds).into());
         window.set_embed_metadata(preset.presets.embed_metadata);
+        window.set_embed_subtitles(preset.presets.embed_subtitles);
+        window.set_split_chapters(preset.presets.split_chapters);
         window.set_audio_format(preset.presets.audio_format.as_database_value().into());
         window.set_audio_quality(preset.presets.audio_quality.as_database_value().into());
         window.set_video_quality(preset.presets.video_quality.label().into());
@@ -6152,6 +6587,281 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let trim_cancel = Arc::new(Mutex::new(None::<watch::Sender<bool>>));
+    let cancel_trim = trim_cancel.clone();
+    window.on_library_trim_cancel_requested(move || {
+        if let Ok(current) = cancel_trim.lock()
+            && let Some(sender) = current.as_ref()
+        {
+            let _ = sender.send(true);
+        }
+    });
+    let trim_store = store.clone();
+    let trim_ffmpeg = dependencies.ffmpeg.clone();
+    let trim_window = window.as_weak();
+    let trim_handle = handle.clone();
+    let trim_shutdown = shutdown_started.clone();
+    window.on_library_trim_requested(move |id, start, end| {
+        let id = id.to_string();
+        let parse_seconds = |value: &str| value.trim().parse::<f64>().ok();
+        let range = parse_seconds(&start)
+            .zip(parse_seconds(&end))
+            .filter(|(start, end)| validate_time_range(Some(*start), Some(*end)).is_ok());
+        let Some((start, end)) = range else {
+            if let Some(window) = trim_window.upgrade() {
+                window.set_trim_busy(false);
+                window.set_trim_status(
+                    "Enter valid start and end seconds, with end after start.".into(),
+                );
+            }
+            return;
+        };
+        if trim_shutdown.load(Ordering::Acquire) {
+            if let Some(window) = trim_window.upgrade() {
+                window.set_trim_busy(false);
+                window.set_trim_status("The application is shutting down.".into());
+            }
+            return;
+        }
+        let (cancel_sender, cancel_receiver) = watch::channel(false);
+        if let Ok(mut current) = trim_cancel.lock() {
+            *current = Some(cancel_sender.clone());
+        } else {
+            if let Some(window) = trim_window.upgrade() {
+                window.set_trim_busy(false);
+                window.set_trim_status("Could not start trimming.".into());
+            }
+            return;
+        }
+        let store = trim_store.clone();
+        let ffmpeg = trim_ffmpeg.clone();
+        let weak_window = trim_window.clone();
+        let cancel_state = trim_cancel.clone();
+        let shutdown = trim_shutdown.clone();
+        trim_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id && record.status == "Completed")
+                    .context("This completed library item no longer exists.")?;
+                anyhow::ensure!(
+                    matches!(
+                        record.download_mode,
+                        DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                    ),
+                    "Only audio and video files can be trimmed."
+                );
+                let input =
+                    PathBuf::from(record.output_path.context("This item has no local file.")?);
+                let dialog_input = input.clone();
+                let output =
+                    tokio::task::spawn_blocking(move || local_trim::pick_output(&dialog_input))
+                        .await
+                        .context("Join trim save dialog")??;
+                let Some(output) = output else { return Ok(None) };
+                anyhow::ensure!(!shutdown.load(Ordering::Acquire), "Trim canceled.");
+                let trim = local_trim::trim(&ffmpeg, &input, &output, start, end, cancel_receiver);
+                tokio::pin!(trim);
+                loop {
+                    tokio::select! {
+                        result = &mut trim => { result?; break; }
+                        _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                            if shutdown.load(Ordering::Acquire) {
+                                let _ = cancel_sender.send(true);
+                            }
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(Some(output.clone()))
+            }
+            .await;
+            if let Ok(mut current) = cancel_state.lock() {
+                *current = None;
+            }
+            let status = match result {
+                Ok(Some(output)) => format!(
+                    "Trimmed copy saved to {}. Refresh the folder to view it.",
+                    output.display()
+                ),
+                Ok(None) => "Trim canceled.".to_owned(),
+                Err(error) => format!("Could not trim media: {error}"),
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade()
+                    && window.get_trim_id().as_str() == id
+                {
+                    window.set_trim_status(status.into());
+                    window.set_trim_busy(false);
+                }
+            });
+        });
+    });
+
+    let verification_store = store.clone();
+    let verification_ffprobe = dependencies.ffprobe.clone();
+    let verification_window = window.as_weak();
+    let verification_handle = handle.clone();
+    window.on_library_verify_requested(move |id| {
+        let id = id.to_string();
+        let store = verification_store.clone();
+        let ffprobe = verification_ffprobe.clone();
+        let weak_window = verification_window.clone();
+        verification_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id)
+                    .context("This library item no longer exists.")?;
+                let path = record
+                    .output_path
+                    .as_deref()
+                    .context("This library item has no local file.")?;
+                let report =
+                    media_tools::verify(Path::new(path), &ffprobe, record.download_mode).await?;
+                Ok::<_, anyhow::Error>(report.summary())
+            }
+            .await;
+            let report = result.unwrap_or_else(|error| format!("Verification failed: {error}"));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade()
+                    && window.get_verification_id().as_str() == id
+                {
+                    window.set_verification_report(report.into());
+                    window.set_verification_busy(false);
+                }
+            });
+        });
+    });
+
+    let transcript_store = store.clone();
+    let transcript_window = window.as_weak();
+    let transcript_handle = handle.clone();
+    let transcript_events = events_tx.clone();
+    let show_transcript = move |id: String, query: String| {
+        let store = transcript_store.clone();
+        let weak_window = transcript_window.clone();
+        let events = transcript_events.clone();
+        transcript_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id)
+                    .context("This library item no longer exists.")?;
+                let preview = tokio::task::spawn_blocking(move || {
+                    transcript::load_transcript(&record)
+                        .map(|transcript| transcript.preview(&query))
+                })
+                .await
+                .context("Join transcript reader")??;
+                Ok::<_, anyhow::Error>(preview)
+            }
+            .await;
+            let preview = match result {
+                Ok(preview) => preview,
+                Err(error) => {
+                    let _ =
+                        events.send(UiEvent::Status(format!("Could not read transcript: {error}")));
+                    format!("Could not read transcript: {error}")
+                }
+            };
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade()
+                    && window.get_transcript_id().as_str() == id
+                {
+                    window.set_transcript_preview(preview.into());
+                    window.set_transcript_busy(false);
+                }
+            });
+        });
+    };
+    let show_transcript = Arc::new(show_transcript);
+    let open_transcript = show_transcript.clone();
+    window.on_transcript_open_requested(move |id| open_transcript(id.to_string(), String::new()));
+    let search_transcript = show_transcript.clone();
+    let search_transcript_window = window.as_weak();
+    window.on_transcript_search_requested(move |query| {
+        if let Some(window) = search_transcript_window.upgrade() {
+            let id = window.get_transcript_id().to_string();
+            if !id.is_empty() {
+                window.set_transcript_busy(true);
+                search_transcript(id, query.to_string());
+            }
+        }
+    });
+    let export_transcript_store = store.clone();
+    let export_transcript_window = window.as_weak();
+    let export_transcript_events = events_tx.clone();
+    let export_transcript_handle = handle.clone();
+    window.on_transcript_export_requested(move |id, timestamps| {
+        let id = id.to_string();
+        let store = export_transcript_store.clone();
+        let weak_window = export_transcript_window.clone();
+        let events = export_transcript_events.clone();
+        if let Some(window) = weak_window.upgrade() {
+            window.set_transcript_busy(true);
+        }
+        export_transcript_handle.spawn(async move {
+            let result = async {
+                let record = store
+                    .list_downloads()
+                    .await?
+                    .into_iter()
+                    .find(|record| record.id == id)
+                    .context("This library item no longer exists.")?;
+                tokio::task::spawn_blocking(move || {
+                    let transcript = transcript::load_transcript(&record)?;
+                    let Some(path) = transcript::pick_export_path()? else {
+                        return Ok(None);
+                    };
+                    anyhow::ensure!(
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("txt")),
+                        "Choose a .txt file for the transcript."
+                    );
+                    if let Ok(destination) = std::fs::canonicalize(&path) {
+                        anyhow::ensure!(
+                            std::fs::canonicalize(&transcript.source_path).ok().as_ref()
+                                != Some(&destination)
+                                && record
+                                    .output_path
+                                    .as_deref()
+                                    .and_then(|output| std::fs::canonicalize(output).ok())
+                                    .as_ref()
+                                    != Some(&destination),
+                            "The transcript cannot overwrite its source or media file."
+                        );
+                    }
+                    std::fs::write(&path, transcript.render(timestamps))
+                        .with_context(|| format!("Write transcript to {}", path.display()))?;
+                    Ok::<_, anyhow::Error>(Some(path))
+                })
+                .await
+                .context("Join transcript export")?
+            }
+            .await;
+            let message = match result {
+                Ok(Some(path)) => format!("Transcript exported to {}.", path.display()),
+                Ok(None) => "Transcript export canceled.".to_owned(),
+                Err(error) => format!("Could not export transcript: {error}"),
+            };
+            let _ = events.send(UiEvent::Status(message));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak_window.upgrade()
+                    && window.get_transcript_id().as_str() == id
+                {
+                    window.set_transcript_busy(false);
+                }
+            });
+        });
+    });
+
     let annotations_store = store.clone();
     let annotations_events = events_tx.clone();
     let annotations_handle = handle.clone();
@@ -6602,8 +7312,19 @@ async fn run_queue_dispatcher(
                 retry_after_error = true;
             }
         }
+        let queue_window = match store.load_queue_window().await {
+            Ok(window) => Some(window),
+            Err(error) => {
+                error!(%error, "read daily queue window; delaying dispatch");
+                retry_after_error = true;
+                None
+            }
+        };
         loop {
             if shutdown_started.load(Ordering::Acquire) {
+                break;
+            }
+            if !queue_window.is_some_and(|window| window.allows_now()) {
                 break;
             }
             let limit = match store.load_max_concurrent_downloads().await {
@@ -6744,6 +7465,17 @@ async fn run_queue_dispatcher(
             )
         } else {
             retry_wait
+        };
+        // Recheck local time while the daily window is closed, including after clock changes.
+        let wait_duration = if queue_window
+            .is_some_and(|window| window.enabled() && !window.allows_now())
+        {
+            Some(
+                wait_duration
+                    .map_or(Duration::from_secs(30), |delay| delay.min(Duration::from_secs(30))),
+            )
+        } else {
+            wait_duration
         };
         if workers.is_empty() {
             if let Some(delay) = wait_duration {
@@ -7046,6 +7778,16 @@ async fn run_download_job(
                     .with_collision_policy(active.collision_policy, &active.id)
                     .with_video_output_preferences(active.video_codec, active.video_container)
                     .with_time_range(active.range_start_seconds, active.range_end_seconds)
+                    .with_split_chapters(
+                        active.split_chapters
+                            && matches!(
+                                active.download_mode,
+                                DownloadMode::Video
+                                    | DownloadMode::VideoOnly
+                                    | DownloadMode::AudioOnly
+                            ),
+                    )
+                    .with_embed_subtitles(active.embed_subtitles)
                     .with_embed_metadata(
                         active.embed_metadata
                             && matches!(
@@ -7076,8 +7818,11 @@ async fn run_download_job(
             final_record.status = "Completed".to_owned();
             final_record.progress = 100.0;
             final_record.output_path = result.output_path;
+            final_record.chapter_paths = result.chapter_paths;
             final_record.error = None;
-            let message = if final_record.download_mode == DownloadMode::SubtitlesOnly {
+            let message = if !final_record.chapter_paths.is_empty() {
+                "Chapter files saved."
+            } else if final_record.download_mode == DownloadMode::SubtitlesOnly {
                 "Subtitle sidecar saved."
             } else if final_record.download_mode == DownloadMode::MetadataOnly {
                 "Metadata sidecar saved."
@@ -7134,13 +7879,13 @@ async fn run_download_job(
     } else {
         None
     };
-    if let Some(next_run) = next_scheduled_run.as_ref() {
-        if let Some(timestamp) = next_run.scheduled_at {
-            status_message.push_str(&format!(
-                " Next run is scheduled for {} local time.",
-                format_local_schedule(timestamp)
-            ));
-        }
+    if let Some(next_run) = next_scheduled_run.as_ref()
+        && let Some(timestamp) = next_run.scheduled_at
+    {
+        status_message.push_str(&format!(
+            " Next run is scheduled for {} local time.",
+            format_local_schedule(timestamp)
+        ));
     }
     let persisted = if canceled {
         store.finish_canceled_download(final_record.clone()).await
@@ -7445,6 +8190,8 @@ fn queued_batch_record(
     record.video_codec = settings.presets.video_codec;
     record.video_container = settings.presets.video_container;
     record.embed_metadata = settings.presets.embed_metadata;
+    record.embed_subtitles = settings.presets.embed_subtitles;
+    record.split_chapters = settings.presets.split_chapters;
     record.range_start_seconds = settings.presets.range_start_seconds;
     record.range_end_seconds = settings.presets.range_end_seconds;
     record.download_mode = settings.presets.mode;
@@ -7858,7 +8605,9 @@ async fn filter_duplicate_records(
                     && other.video_quality == record.video_quality
                     && other.video_codec == record.video_codec
                     && other.video_container == record.video_container
+                    && other.embed_subtitles == record.embed_subtitles
                     && other.embed_metadata == record.embed_metadata
+                    && other.split_chapters == record.split_chapters
                     && other.range_start_seconds == record.range_start_seconds
                     && other.range_end_seconds == record.range_end_seconds
                     && other.selected_format_id == record.selected_format_id
@@ -8037,6 +8786,8 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.video_codec = completed.video_codec;
     next.video_container = completed.video_container;
     next.embed_metadata = completed.embed_metadata;
+    next.embed_subtitles = completed.embed_subtitles;
+    next.split_chapters = completed.split_chapters;
     next.range_start_seconds = completed.range_start_seconds;
     next.range_end_seconds = completed.range_end_seconds;
     next.download_directory = completed.download_directory.clone();

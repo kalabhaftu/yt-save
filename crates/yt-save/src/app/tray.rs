@@ -128,17 +128,20 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
     let quit_guard = shutdown_started.clone();
     let quit_committed = shutdown_committed.clone();
     tray.on_quit_requested(move || {
-        begin_orderly_quit(
-            quit_handle.clone(),
-            quit_store.clone(),
-            quit_active_jobs.clone(),
-            quit_subscription_checks.clone(),
-            quit_queue_wake.clone(),
-            quit_events.clone(),
-            quit_window.clone(),
-            quit_dispatch_gate.clone(),
-            ShutdownState { started: quit_guard.clone(), committed: quit_committed.clone() },
-        );
+        begin_orderly_quit(QuitContext {
+            handle: quit_handle.clone(),
+            store: quit_store.clone(),
+            active_jobs: quit_active_jobs.clone(),
+            subscription_check_active: quit_subscription_checks.clone(),
+            queue_wake: quit_queue_wake.clone(),
+            events: quit_events.clone(),
+            window: quit_window.clone(),
+            dispatch_gate: quit_dispatch_gate.clone(),
+            shutdown: ShutdownState {
+                started: quit_guard.clone(),
+                committed: quit_committed.clone(),
+            },
+        });
     });
 
     let preferences_state = preferences.clone();
@@ -201,17 +204,20 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
         if close_to_tray {
             CloseRequestResponse::HideWindow
         } else {
-            begin_orderly_quit(
-                close_handle.clone(),
-                close_store.clone(),
-                close_active_jobs.clone(),
-                close_subscription_checks.clone(),
-                close_queue_wake.clone(),
-                close_events.clone(),
-                close_window.clone(),
-                close_dispatch_gate.clone(),
-                ShutdownState { started: close_guard.clone(), committed: close_committed.clone() },
-            );
+            begin_orderly_quit(QuitContext {
+                handle: close_handle.clone(),
+                store: close_store.clone(),
+                active_jobs: close_active_jobs.clone(),
+                subscription_check_active: close_subscription_checks.clone(),
+                queue_wake: close_queue_wake.clone(),
+                events: close_events.clone(),
+                window: close_window.clone(),
+                dispatch_gate: close_dispatch_gate.clone(),
+                shutdown: ShutdownState {
+                    started: close_guard.clone(),
+                    committed: close_committed.clone(),
+                },
+            });
             CloseRequestResponse::KeepWindowShown
         }
     });
@@ -276,7 +282,7 @@ pub(super) fn cancel_staged_update_helper(
     Ok(())
 }
 
-fn begin_orderly_quit(
+struct QuitContext {
     handle: tokio::runtime::Handle,
     store: Store,
     active_jobs: ActiveJobs,
@@ -286,7 +292,20 @@ fn begin_orderly_quit(
     window: slint::Weak<MainWindow>,
     dispatch_gate: Arc<AsyncMutex<()>>,
     shutdown: ShutdownState,
-) {
+}
+
+fn begin_orderly_quit(context: QuitContext) {
+    let QuitContext {
+        handle,
+        store,
+        active_jobs,
+        subscription_check_active,
+        queue_wake,
+        events,
+        window,
+        dispatch_gate,
+        shutdown,
+    } = context;
     let shutdown_started = shutdown.started;
     let shutdown_committed = shutdown.committed;
     if shutdown_started.swap(true, Ordering::AcqRel) {

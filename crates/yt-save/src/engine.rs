@@ -34,6 +34,7 @@ const OUTPUT_PREFIX: &str = "__YT_SAVE_OUTPUT__";
 const SUBTITLE_OUTPUT_PREFIX: &str = "__YT_SAVE_SUBTITLE_OUTPUT__";
 const METADATA_OUTPUT_PREFIX: &str = "__YT_SAVE_METADATA_OUTPUT__";
 const THUMBNAIL_OUTPUT_PREFIX: &str = "__YT_SAVE_THUMBNAIL_OUTPUT__";
+const CHAPTER_OUTPUT_PREFIX: &str = "__YT_SAVE_CHAPTER_OUTPUT__";
 #[cfg(test)]
 const OUTPUT_TEMPLATE: &str = "%(playlist_title|.)s/%(title)s [%(id)s].%(ext)s";
 const MAX_METADATA_SIDECAR_BYTES: u64 = 64 * 1024 * 1024;
@@ -56,7 +57,10 @@ pub(crate) fn is_retryable_engine_error(error: &anyhow::Error) -> bool {
 
 #[derive(Clone, Debug)]
 pub(crate) struct DownloadOptions {
+    split_chapters: bool,
+    chapter_attempt_id: uuid::Uuid,
     embed_metadata: bool,
+    embed_subtitles: bool,
     range_start_seconds: Option<f64>,
     range_end_seconds: Option<f64>,
     mode: DownloadMode,
@@ -80,7 +84,10 @@ pub(crate) struct DownloadOptions {
 impl Default for DownloadOptions {
     fn default() -> Self {
         Self {
+            split_chapters: false,
+            chapter_attempt_id: uuid::Uuid::new_v4(),
             embed_metadata: false,
+            embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
             mode: DownloadMode::default(),
@@ -110,7 +117,10 @@ impl DownloadOptions {
         audio_quality: AudioQuality,
     ) -> Self {
         Self {
+            split_chapters: false,
+            chapter_attempt_id: uuid::Uuid::new_v4(),
             embed_metadata: false,
+            embed_subtitles: false,
             range_start_seconds: None,
             range_end_seconds: None,
             mode,
@@ -145,6 +155,16 @@ impl DownloadOptions {
 
     pub(crate) fn with_embed_metadata(mut self, enabled: bool) -> Self {
         self.embed_metadata = enabled;
+        self
+    }
+
+    pub(crate) fn with_embed_subtitles(mut self, enabled: bool) -> Self {
+        self.embed_subtitles = enabled;
+        self
+    }
+
+    pub(crate) fn with_split_chapters(mut self, enabled: bool) -> Self {
+        self.split_chapters = enabled;
         self
     }
 
@@ -253,6 +273,7 @@ impl ProgressUpdate {
 #[derive(Clone, Debug)]
 pub struct DownloadResult {
     pub output_path: Option<String>,
+    pub chapter_paths: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -542,6 +563,12 @@ impl DownloadEngine {
         let sidecar_output_directory =
             options.output_directory.clone().unwrap_or_else(|| self.output_directory.clone());
         let download_mode = options.mode;
+        let embed_subtitles = options.embed_subtitles;
+        let chapter_directory = if options.split_chapters {
+            Some(chapter_output_directory(&sidecar_output_directory, &options)?)
+        } else {
+            None
+        };
         self.require_yt_dlp()?;
         let mut command = self.download_command(url, playlist_index, options)?;
         let mut cookie_lease = self.attach_cookie_lease(url, &mut command).await?;
@@ -557,6 +584,7 @@ impl DownloadEngine {
         });
 
         let mut output_path = None;
+        let mut chapter_report = None;
         let mut lines = BufReader::new(stdout).lines();
         let mut stop_signal = JobSignal::Continue;
         loop {
@@ -579,7 +607,12 @@ impl DownloadEngine {
                 }
                 line = lines.next_line() => {
                     match line {
-                        Ok(Some(line)) => process_download_line(&line, &mut output_path, &mut on_progress),
+                        Ok(Some(line)) => {
+                            if let Some(report) = line.strip_prefix(CHAPTER_OUTPUT_PREFIX) {
+                                chapter_report = Some(report.to_owned());
+                            }
+                            process_download_line(&line, &mut output_path, &mut on_progress);
+                        }
                         Ok(None) => break,
                         Err(error) => {
                             let read_error = anyhow::Error::from(error).context("read yt-dlp output");
@@ -629,6 +662,9 @@ impl DownloadEngine {
         Self::refresh_cookie_lease(cookie_lease.take()).await;
         if stop_signal != JobSignal::Continue {
             while let Some(line) = lines.next_line().await.context("read yt-dlp output")? {
+                if let Some(report) = line.strip_prefix(CHAPTER_OUTPUT_PREFIX) {
+                    chapter_report = Some(report.to_owned());
+                }
                 process_download_line(&line, &mut output_path, &mut on_progress);
             }
         }
@@ -640,10 +676,79 @@ impl DownloadEngine {
             warn!(code = ?status.code(), "yt-dlp download failed");
             return Err(self.yt_dlp_error(stderr.trim()));
         }
+        if let Some(directory) = chapter_directory {
+            let chapter_paths = self
+                .verify_chapter_outputs(
+                    download_mode,
+                    &directory,
+                    &sidecar_output_directory,
+                    chapter_report,
+                )
+                .await?;
+            if embed_subtitles {
+                for path in &chapter_paths {
+                    self.verify_embedded_subtitles(Path::new(path)).await?;
+                }
+            }
+            return Ok(EngineOutcome::Completed(DownloadResult {
+                output_path: chapter_paths.first().cloned(),
+                chapter_paths,
+            }));
+        }
         let output_path = self
             .verify_download_output(download_mode, output_path, &sidecar_output_directory)
             .await?;
-        Ok(EngineOutcome::Completed(DownloadResult { output_path: Some(output_path) }))
+        if embed_subtitles {
+            self.verify_embedded_subtitles(Path::new(&output_path)).await?;
+        }
+        Ok(EngineOutcome::Completed(DownloadResult {
+            output_path: Some(output_path),
+            chapter_paths: Vec::new(),
+        }))
+    }
+
+    async fn verify_chapter_outputs(
+        &self,
+        mode: DownloadMode,
+        directory: &Path,
+        destination: &Path,
+        report: Option<String>,
+    ) -> Result<Vec<String>> {
+        let report = report.filter(|report| !matches!(report.trim(), "" | "NA" | "null")).context(
+            "yt-dlp reported no chapters. This media may not contain chapter information.",
+        )?;
+        let chapters: Vec<serde_json::Value> =
+            serde_json::from_str(&report).context("parse yt-dlp chapter output")?;
+        if chapters.is_empty() || chapters.len() > 1000 {
+            bail!(
+                "No chapters were produced, or the chapter count exceeds the supported limit of 1000."
+            );
+        }
+        let root =
+            tokio::fs::canonicalize(destination).await.context("resolve download destination")?;
+        let directory =
+            tokio::fs::canonicalize(directory).await.context("locate chapter output folder")?;
+        if !directory.starts_with(&root) {
+            bail!("The chapter output folder resolves outside the download destination.");
+        }
+        let mut paths = Vec::with_capacity(chapters.len());
+        let mut seen = std::collections::HashSet::new();
+        for chapter in chapters {
+            let path = chapter.get("filepath").and_then(serde_json::Value::as_str)
+                .filter(|path| !path.trim().is_empty())
+                .context("yt-dlp did not report a file for every chapter; the full media may remain in the destination.")?;
+            let path = PathBuf::from(path);
+            let path = if path.is_absolute() { path } else { destination.join(path) };
+            let resolved =
+                tokio::fs::canonicalize(&path).await.context("locate a reported chapter file")?;
+            if resolved.parent() != Some(directory.as_path()) || !seen.insert(resolved) {
+                bail!("A chapter path is duplicated or outside its assigned output folder.");
+            }
+            let reported = path.to_string_lossy().into_owned();
+            self.verify_download_output(mode, Some(reported), &directory).await?;
+            paths.push(path.to_string_lossy().into_owned());
+        }
+        Ok(paths)
     }
 
     async fn verify_download_output(
@@ -697,6 +802,51 @@ impl DownloadEngine {
         }
 
         Ok(path.to_string_lossy().into_owned())
+    }
+
+    async fn verify_embedded_subtitles(&self, path: &Path) -> Result<()> {
+        let mut command = Command::new(&self.dependencies.ffprobe);
+        command
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "s",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "json",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!("FFprobe subtitle validation timed out after 30 seconds.")
+            })?
+            .context("start FFprobe subtitle validation")?;
+        if !output.status.success() {
+            bail!("FFprobe could not validate the embedded subtitles.");
+        }
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .context("parse FFprobe subtitle validation output")?;
+        let has_subtitle =
+            value.get("streams").and_then(serde_json::Value::as_array).is_some_and(|streams| {
+                streams.iter().any(|stream| {
+                    stream.get("codec_type").and_then(serde_json::Value::as_str) == Some("subtitle")
+                })
+            });
+        if !has_subtitle {
+            bail!(
+                "No subtitle stream was embedded. The selected captions may be unavailable or incompatible with the output container. The downloaded media was kept."
+            );
+        }
+        Ok(())
     }
 
     async fn verify_media_streams(&self, path: &Path, mode: DownloadMode) -> Result<()> {
@@ -789,6 +939,17 @@ impl DownloadEngine {
         validate_output_directory(output_directory)?;
         validate_time_range(options.range_start_seconds, options.range_end_seconds)
             .map_err(anyhow::Error::msg)?;
+        if options.embed_subtitles {
+            if !matches!(options.mode, DownloadMode::Video | DownloadMode::VideoOnly) {
+                bail!("Embedding subtitles is available for video downloads only.");
+            }
+            if !self.dependencies.ffmpeg.is_file() || !self.dependencies.ffprobe.is_file() {
+                bail!("Embedding subtitles requires the bundled FFmpeg and FFprobe tools.");
+            }
+            if normalize_subtitle_languages(&options.subtitle_languages).is_none() {
+                bail!("Enter one or more subtitle language codes, such as en or en,fr.");
+            }
+        }
         if options.embed_metadata {
             if !matches!(
                 options.mode,
@@ -802,6 +963,21 @@ impl DownloadEngine {
         }
         let has_range =
             options.range_start_seconds.is_some() || options.range_end_seconds.is_some();
+        if options.split_chapters {
+            if !matches!(
+                options.mode,
+                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+            ) {
+                bail!("Chapter splitting is available for video and audio downloads only.");
+            }
+            if has_range {
+                bail!("Chapter splitting cannot be combined with a time range.");
+            }
+            if !self.dependencies.ffmpeg.is_file() || !self.dependencies.ffprobe.is_file() {
+                bail!("Chapter splitting requires the bundled FFmpeg and FFprobe tools.");
+            }
+            chapter_output_directory(output_directory, &options)?;
+        }
         if has_range {
             if !matches!(
                 options.mode,
@@ -854,8 +1030,38 @@ impl DownloadEngine {
             output_template = format!("{stem} [{id}]{extension}");
         }
         let mut command = self.base_command();
+        if options.embed_subtitles {
+            let languages = normalize_subtitle_languages(&options.subtitle_languages)
+                .context("Invalid subtitle language selection.")?;
+            let format = options.subtitle_format.as_database_value();
+            command.arg("--write-subs");
+            if options.include_auto_subtitles {
+                command.arg("--write-auto-subs");
+            }
+            command
+                .arg("--sub-langs")
+                .arg(languages)
+                .arg("--sub-format")
+                .arg(format!("{format}/best"))
+                .arg("--convert-subs")
+                .arg(format)
+                .arg("--embed-subs");
+        }
         if options.embed_metadata {
             command.arg("--embed-metadata").arg("--no-embed-info-json");
+        }
+        if options.split_chapters {
+            let job_id = uuid::Uuid::parse_str(&options.collision_job_id)
+                .context("chapter splitting requires a valid job UUID")?;
+            command
+                .arg("--split-chapters")
+                .arg("--output")
+                .arg(format!(
+                    "chapter:Chapters/{job_id}/{}/%(section_number)03d - %(section_title)s.%(ext)s",
+                    options.chapter_attempt_id
+                ))
+                .arg("--print")
+                .arg(format!("after_move:{CHAPTER_OUTPUT_PREFIX}%(chapters)j"));
         }
         if has_range {
             let start = time_range_seconds(options.range_start_seconds.unwrap_or(0.0));
@@ -1049,6 +1255,15 @@ impl DownloadEngine {
         command.arg("--dump-single-json").arg(url);
         Ok(command)
     }
+}
+
+fn chapter_output_directory(destination: &Path, options: &DownloadOptions) -> Result<PathBuf> {
+    let job_id = uuid::Uuid::parse_str(&options.collision_job_id)
+        .context("chapter splitting requires a valid job UUID")?;
+    Ok(destination
+        .join("Chapters")
+        .join(job_id.to_string())
+        .join(options.chapter_attempt_id.to_string()))
 }
 
 fn validate_output_directory(path: &Path) -> Result<()> {
@@ -1397,6 +1612,59 @@ fn url_host(value: &str) -> String {
 mod tests {
     use super::*;
     use crate::dependencies::DependencyPaths;
+
+    #[test]
+    fn chapter_splitting_uses_an_isolated_template_and_rejects_incompatible_options() {
+        let root = std::env::temp_dir().join(format!("yt-save-chapters-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let ffmpeg = root.join("ffmpeg.exe");
+        let ffprobe = root.join("ffprobe.exe");
+        std::fs::write(&ffmpeg, b"fixture").unwrap();
+        std::fs::write(&ffprobe, b"fixture").unwrap();
+        let engine = DownloadEngine::new(
+            DependencyPaths {
+                directory: root.clone(),
+                yt_dlp: root.join("yt-dlp.exe"),
+                deno: root.join("deno.exe"),
+                ffmpeg,
+                ffprobe,
+            },
+            root.clone(),
+        );
+        let job_id = uuid::Uuid::new_v4().to_string();
+        let options = DownloadOptions::default()
+            .with_collision_policy(FileCollisionPolicy::Preserve, &job_id)
+            .with_split_chapters(true);
+        let command =
+            engine.download_command("https://example.test/video", None, options.clone()).unwrap();
+        let args: Vec<_> =
+            command.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.iter().any(|arg| arg == "--split-chapters"));
+        assert!(args.iter().any(|arg| arg.starts_with(&format!("chapter:Chapters/{job_id}/"))));
+        assert!(
+            args.iter()
+                .any(|arg| arg == &format!("after_move:{CHAPTER_OUTPUT_PREFIX}%(chapters)j"))
+        );
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/video",
+                    None,
+                    options.with_time_range(Some(1.0), None)
+                )
+                .is_err()
+        );
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/video",
+                    None,
+                    DownloadOptions::default().with_split_chapters(true)
+                )
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn video_output_preferences_sort_and_remux_only_video_jobs() {
@@ -2084,6 +2352,57 @@ mod tests {
                     "https://example.test/list",
                     Some(1),
                     DownloadOptions::default().with_time_range(Some(1.0), None)
+                )
+                .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn embedding_subtitles_requires_tools_and_selects_requested_captions() {
+        let root = std::env::temp_dir().join(format!("yt-save-engine-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let dependencies = DependencyPaths {
+            directory: root.clone(),
+            yt_dlp: root.join("yt-dlp.exe"),
+            deno: root.join("deno.exe"),
+            ffmpeg: root.join("ffmpeg.exe"),
+            ffprobe: root.join("ffprobe.exe"),
+        };
+        let engine = DownloadEngine::new(dependencies.clone(), root.clone());
+        let options = DownloadOptions::default().with_embed_subtitles(true).with_subtitle_options(
+            "en,fr".to_owned(),
+            SubtitleFormat::Srt,
+            true,
+        );
+        assert!(
+            engine.download_command("https://example.test/watch", None, options.clone()).is_err()
+        );
+        std::fs::write(&dependencies.ffmpeg, b"fixture").unwrap();
+        std::fs::write(&dependencies.ffprobe, b"fixture").unwrap();
+        let args = engine
+            .download_command("https://example.test/watch", None, options)
+            .unwrap()
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        for flag in ["--write-subs", "--write-auto-subs", "--embed-subs", "--convert-subs"] {
+            assert!(args.iter().any(|arg| arg == flag));
+        }
+        let index = args.iter().position(|arg| arg == "--sub-langs").unwrap();
+        assert_eq!(args[index + 1], "en,fr");
+        assert!(
+            engine
+                .download_command(
+                    "https://example.test/watch",
+                    None,
+                    DownloadOptions::new(
+                        DownloadMode::AudioOnly,
+                        AudioFormat::Original,
+                        AudioQuality::Best
+                    )
+                    .with_embed_subtitles(true)
                 )
                 .is_err()
         );

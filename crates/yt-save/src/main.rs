@@ -19,6 +19,7 @@ mod engine;
 mod history;
 mod model;
 mod persistence;
+mod queue_window;
 #[cfg(windows)]
 mod single_instance;
 #[cfg(windows)]

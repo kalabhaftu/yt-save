@@ -1,6 +1,88 @@
 use super::super::*;
 
 #[tokio::test]
+async fn storage_pause_ownership_survives_reopen_and_cannot_resume_manual_pauses() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let path = directory.join("state.sqlite3");
+    let store = Store::open(path.clone()).unwrap();
+    let mut active =
+        DownloadRecord::queued("storage".into(), "https://example.test/media".into(), 1);
+    active.status = "Downloading".into();
+    store.save_download(active.clone()).await.unwrap();
+    assert!(store.request_storage_pause("storage", 2).await.unwrap());
+    assert!(!store.request_storage_pause("storage", 3).await.unwrap());
+    assert!(store.finish_paused_download(active.clone()).await.unwrap());
+    drop(store);
+    let store = Store::open(path).unwrap();
+    assert!(store.storage_pause_requirements().await.unwrap().contains_key("storage"));
+    assert!(store.resume_download("storage", 4).await.unwrap().is_some());
+    assert!(store.storage_pause_requirements().await.unwrap().is_empty());
+    assert!(store.pause_queued_download("storage", 5).await.unwrap());
+    assert!(!store.resume_storage_download("storage", 6).await.unwrap());
+    assert!(store.resume_download("storage", 7).await.unwrap().is_some());
+    active.updated_at = 8;
+    assert!(!store.update_active_download(active.clone()).await.unwrap());
+    // A worker-reported failure may claim only an active row.
+    store.save_download(active.clone()).await.unwrap();
+    assert!(
+        store
+            .pause_for_storage_requirement(active, "storage unavailable".into(), Some(4096))
+            .await
+            .unwrap()
+    );
+    assert!(store.storage_pause_requirements().await.unwrap().contains_key("storage"));
+    assert_eq!(store.storage_pause_requirements().await.unwrap().get("storage"), Some(&4096));
+    assert!(store.resume_storage_download("storage", 9).await.unwrap());
+    assert!(!store.resume_storage_download("storage", 10).await.unwrap());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn unknown_disk_full_requires_manual_resume() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite3")).unwrap();
+    let mut active = DownloadRecord::queued("full".into(), "https://example.test/media".into(), 1);
+    active.status = "Downloading".into();
+    store.save_download(active.clone()).await.unwrap();
+    assert!(store.pause_for_storage_error(active, "disk full".into()).await.unwrap());
+    assert!(store.storage_pause_requirements().await.unwrap().is_empty());
+    assert!(!store.resume_storage_download("full", 2).await.unwrap());
+    assert!(store.resume_download("full", 3).await.unwrap().is_some());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn manual_pause_and_cancel_do_not_acquire_storage_ownership() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite3")).unwrap();
+    let mut active =
+        DownloadRecord::queued("manual".into(), "https://example.test/media".into(), 1);
+    active.status = "Downloading".into();
+    store.save_download(active.clone()).await.unwrap();
+    assert!(store.request_active_pause("manual", 2).await.unwrap());
+    assert!(!store.request_storage_pause("manual", 3).await.unwrap());
+    assert!(!store.pause_for_storage_error(active, "unavailable".into()).await.unwrap());
+    assert!(
+        store
+            .finish_paused_download(DownloadRecord::queued(
+                "manual".into(),
+                "https://example.test/media".into(),
+                4
+            ))
+            .await
+            .unwrap()
+    );
+    assert!(store.storage_pause_requirements().await.unwrap().is_empty());
+    assert!(!store.resume_storage_download("manual", 5).await.unwrap());
+    assert!(store.cancel_queued_download("manual", 6).await.unwrap());
+    assert!(!store.resume_storage_download("manual", 7).await.unwrap());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
 async fn annotations_are_validated_and_survive_reopen() {
     let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let path = directory.join("state.sqlite");

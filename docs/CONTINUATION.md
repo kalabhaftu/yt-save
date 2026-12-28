@@ -118,3 +118,13 @@ Continue against the full master brief. Priorities include local conversion tool
 - Active storage monitoring checks destination availability and reserve thresholds with bounded, rotating probes. Two confirmed failures pause work. Only pauses owned by the current app session are automatically resumed after a successful check and when other policies permit. Worker-reported disk-full pauses still require manual retry.
 - WiX 5.0.2 compiled an isolated fixture MSI. No installer was executed for this slice.
 - The combined release suite passed with 326 passed and 1 ignored. Release Clippy and formatting passed. The latest pause-ownership and Library layout changes were included.
+
+## Appearance, storage recovery and runtime updates
+
+- Appearance supports dark and light modes and four accent colors. Preferences persist in SQLite, with high contrast taking precedence.
+- Storage-owned pauses persist across restarts. Automatic recovery checks the saved preflight requirement and current storage reserves. Unknown engine disk-full failures require manual resume.
+- The dependency panel can install a verified official Deno update in a per-user version directory. Restart to activate it. The packaged runtime is preserved. Live update and Windows UI acceptance remain pending.
+- Library collections support searchable notes and tags with explicit saving.
+- After-queue sleep and shutdown remain unintegrated. An experimental helper exists in app/power_action.rs and must not be enabled until all active operations are tracked and the final idle check is protected against new work.
+- Formatting, release tests (333 passed, 1 ignored) and release Clippy passed for the integrated changes. The unregistered power_action and operation_gate helpers are preparatory work and were not compiled or exercised.
+- Operation gate integration must cover background work before any power action is exposed. See the helper APIs and the lifecycle notes above.

@@ -144,6 +144,8 @@ enum LibraryOrganizationAction {
     Create(String),
     Delete(String),
     Member(String, String, bool),
+    Annotate(String, String, String),
+    Search(String),
     Refresh,
 }
 
@@ -1276,6 +1278,10 @@ pub fn run() -> Result<()> {
         &user_engine_directory,
         &packaged_yt_dlp,
     ));
+    let user_deno_directory = paths.data_local.join("deno");
+    let packaged_deno = dependencies.directory.join("deno.exe");
+    dependencies.deno =
+        runtime.block_on(crate::deno_update::recover(&user_deno_directory, &packaged_deno));
     let fallback_directory = validate_download_directory(&paths.downloads)?;
     let configured_directory =
         runtime.block_on(store.get_or_initialize_download_directory(
@@ -1353,6 +1359,9 @@ pub fn run() -> Result<()> {
     let theme = window.global::<crate::AccessibilityTheme>();
     theme.set_high_contrast(high_contrast);
     theme.set_reduced_motion(reduced_motion);
+    let (color_mode, accent_color) = runtime.block_on(store.load_theme_preferences())?;
+    theme.set_color_mode(color_mode.label().into());
+    theme.set_accent_color(accent_color.label().into());
     let palette_shortcut =
         runtime.block_on(store.load_palette_shortcut()).unwrap_or_else(|error| {
             error!(%error, "load palette shortcut; using default");
@@ -1543,6 +1552,33 @@ pub fn run() -> Result<()> {
     let event_initial_records = saved_downloads;
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let theme_store = store.clone();
+    let theme_events = events_tx.clone();
+    let theme_handle = handle.clone();
+    window.on_theme_save_requested(move |mode, accent| {
+        let (Some(mode), Some(accent)) = (
+            crate::persistence::ColorMode::from_label(&mode),
+            crate::persistence::AccentColor::from_label(&accent),
+        ) else {
+            let _ = theme_events.send(UiEvent::Status("Invalid appearance settings.".to_owned()));
+            return;
+        };
+        let store = theme_store.clone();
+        let events = theme_events.clone();
+        theme_handle.spawn(async move {
+            match store.set_theme_preferences(mode, accent, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Appearance settings saved.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save appearance preferences");
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Could not save appearance settings: {error}"
+                    )));
+                }
+            }
+        });
+    });
     let accessibility_store = store.clone();
     let accessibility_events = events_tx.clone();
     let accessibility_handle = handle.clone();
@@ -1687,6 +1723,8 @@ pub fn run() -> Result<()> {
         let mut library_search = String::new();
         let mut library_filter = "All files".to_owned();
         let mut library_collection_filter = "All collections".to_owned();
+        let mut library_collection_search = String::new();
+        let mut selected_collection_id = None::<String>;
         let mut library_favorites = HashSet::<String>::new();
         let mut library_collections = Vec::<crate::persistence::LibraryCollection>::new();
         let mut library_members: Option<HashSet<String>> = None;
@@ -1784,8 +1822,15 @@ pub fn run() -> Result<()> {
                 UiEvent::LibraryOrganization(action) => {
                     use LibraryOrganizationAction as Action;
                     let result: Result<()> = async {
+                        let mut reload_annotations = false;
                         match action {
                             Action::Filter(name) => { library_collection_filter = name; }
+                            Action::Search(query) => { library_collection_search = query; }
+                            Action::Annotate(id, notes, tags) => {
+                                anyhow::ensure!(event_store.set_library_collection_annotations(id, notes, tags, now()).await?,
+                                    "Collection was removed or changed before saving");
+                                reload_annotations = true;
+                            }
                             Action::Open(id) => { library_organize_id = Some(id); }
                             Action::Favorite(id, favorite) => event_store.set_library_favorite(id, favorite).await?,
                             Action::Create(name) => {
@@ -1817,9 +1862,18 @@ pub fn run() -> Result<()> {
                         let memberships = if let Some(id) = library_organize_id.as_ref() {
                             event_store.library_memberships_for(id.clone()).await?
                         } else { HashSet::new() };
+                        let query = library_collection_search.trim().to_lowercase();
                         let names = std::iter::once(SharedString::from("All collections"))
-                            .chain(library_collections.iter().map(|c| SharedString::from(c.name.as_str())))
+                            .chain(library_collections.iter().filter(|c| query.is_empty() ||
+                                format!("{} {} {}", c.name, c.notes, c.tags).to_lowercase().contains(&query))
+                                .map(|c| SharedString::from(c.name.as_str())))
                             .collect::<Vec<_>>();
+                        let selected_collection = library_collections.iter().find(|c| c.name == library_collection_filter);
+                        let current_id = selected_collection.map(|c| c.id.clone());
+                        let annotation = if reload_annotations || current_id != selected_collection_id {
+                            selected_collection.map(|c| (c.notes.clone(), c.tags.clone())).or(Some((String::new(), String::new())))
+                        } else { None };
+                        selected_collection_id = current_id.clone();
                         let collections = library_collections.iter().map(|c| crate::LibraryCollectionRow {
                             id: c.id.as_str().into(), name: format!("{} ({})", c.name, c.member_count).into(),
                             member: memberships.contains(&c.id),
@@ -1833,6 +1887,11 @@ pub fn run() -> Result<()> {
                                 window.set_library_collection_names(ModelRc::new(VecModel::from(names)));
                                 window.set_library_collection_filter(selected.into());
                                 window.set_library_collection_rows(ModelRc::new(VecModel::from(collections)));
+                                window.set_library_selected_collection_id(current_id.unwrap_or_default().into());
+                                if let Some((notes, tags)) = annotation {
+                                    window.set_library_collection_notes(notes.into());
+                                    window.set_library_collection_tags(tags.into());
+                                }
                                 window.set_library_entries(ModelRc::new(VecModel::from(rows)));
                             }
                         });
@@ -2888,6 +2947,63 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let deno_events = events_tx.clone();
+    let deno_handle = handle.clone();
+    let deno_engine = engine.clone();
+    let deno_active = active_jobs.clone();
+    let deno_gate = update_dispatch_gate.clone();
+    let deno_shutdown = shutdown_started.clone();
+    let deno_running = updater_running.clone();
+    let deno_path = dependencies.deno.clone();
+    window.on_deno_update_requested(move || {
+        if deno_shutdown.load(Ordering::Acquire) {
+            let _ = deno_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
+            return;
+        }
+        if deno_running.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let events = deno_events.clone();
+        let engine = deno_engine.clone();
+        let active = deno_active.clone();
+        let gate = deno_gate.clone();
+        let shutdown = deno_shutdown.clone();
+        let running = deno_running.clone();
+        let current = deno_path.clone();
+        let directory = user_deno_directory.clone();
+        let _ = events.send(UiEvent::Status("Checking the official Deno stable release…".to_owned()));
+        deno_handle.spawn(async move {
+            let _ = events.send(UiEvent::DependencyUpdateState(true));
+            let result = async {
+                let _dispatch_guard = gate.lock().await;
+                anyhow::ensure!(!shutdown.load(Ordering::Acquire), "The application is shutting down.");
+                let active_count = active.lock()
+                    .map_err(|_| anyhow::anyhow!("active download state is unavailable"))?.len();
+                anyhow::ensure!(active_count == 0, "Wait for active downloads to finish before updating Deno.");
+                let _process_guard = engine.lock_for_yt_dlp_update().await;
+                // A prior update may already be staged for the next launch.
+                let installed = crate::deno_update::recover(&directory, &current).await;
+                crate::deno_update::check_and_install(&installed, &directory).await
+            }.await;
+            match result {
+                Ok(crate::deno_update::UpdateOutcome::AlreadyCurrent { installed, latest }) => {
+                    let _ = events.send(UiEvent::Status(format!("Deno {installed} is current (latest stable: {latest}).")));
+                }
+                Ok(crate::deno_update::UpdateOutcome::Updated { previous, installed }) => {
+                    let _ = events.send(UiEvent::Status(format!(
+                        "Deno updated from {previous} to {installed}. Restart Yt Save to use the new runtime."
+                    )));
+                }
+                Err(error) => {
+                    error!(%error, "check or install Deno update");
+                    let _ = events.send(UiEvent::Status(format!("Deno update was not installed: {error:#}")));
+                }
+            }
+            running.store(false, Ordering::Release);
+            let _ = events.send(UiEvent::DependencyUpdateState(false));
+        });
+    });
+
     let app_update_release = Arc::new(Mutex::new(None::<AppRelease>));
     let app_update_installer = Arc::new(Mutex::new(None::<StagedAppInstaller>));
     let app_update_busy = Arc::new(AtomicBool::new(false));
@@ -3489,6 +3605,24 @@ pub fn run() -> Result<()> {
         move |name| {
             let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Delete(
                 name.to_string(),
+            )));
+        }
+    });
+    window.on_library_collection_annotations_requested({
+        let events = organization_events.clone();
+        move |id, notes, tags| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Annotate(
+                id.to_string(),
+                notes.to_string(),
+                tags.to_string(),
+            )));
+        }
+    });
+    window.on_library_collection_search_requested({
+        let events = organization_events.clone();
+        move |query| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Search(
+                query.to_string(),
             )));
         }
     });
@@ -9417,10 +9551,16 @@ async fn run_queue_dispatcher(
         }
         // Probe a bounded number of destinations per pass. Rotate the starting
         // record so a stalled share cannot starve other destinations.
+        let storage_paused = match store.storage_pause_requirements().await {
+            Ok(ids) => ids,
+            Err(error) => {
+                error!(%error, "load storage-owned pauses");
+                retry_after_error = true;
+                HashMap::new()
+            }
+        };
         if let (Some(disk), Some(profiles)) = (disk_policy, storage_profiles.as_ref())
-            && (!workers.is_empty()
-                || storage_monitor.has_owned_pauses()
-                || !policy_paused.is_empty())
+            && (!workers.is_empty() || !storage_paused.is_empty() || !policy_paused.is_empty())
         {
             match store.list_downloads().await {
                 Ok(records) => {
@@ -9451,7 +9591,7 @@ async fn run_queue_dispatcher(
                             storage_monitor.forget(&record.id);
                             policy_paused.remove(&record.id);
                         }
-                        let owned = storage_monitor.owns_pause(&record.id);
+                        let owned = storage_paused.contains_key(&record.id);
                         let policy_owned = policy_paused.contains(&record.id);
                         if !active && !owned && !policy_owned {
                             storage_monitor.forget(&record.id);
@@ -9469,26 +9609,29 @@ async fn run_queue_dispatcher(
                             continue;
                         }
                         let destination = PathBuf::from(&record.download_directory);
-                        if !observations.contains_key(&destination) && observations.len() >= 4 {
+                        let required = match crate::active_storage::required_bytes(
+                            &destination,
+                            profiles,
+                            disk,
+                        ) {
+                            Ok(bytes) => {
+                                bytes.max(storage_paused.get(&record.id).copied().unwrap_or(0))
+                            }
+                            Err(message) => {
+                                warn!(job_id = %record.id, %message, "calculate storage reserve");
+                                continue;
+                            }
+                        };
+                        let probe_key = (destination.clone(), required);
+                        if !observations.contains_key(&probe_key) && observations.len() >= 4 {
                             break;
                         }
-                        if !observations.contains_key(&destination) {
-                            let observation = match crate::active_storage::required_bytes(
-                                &destination,
-                                profiles,
-                                disk,
-                            ) {
-                                Ok(required) => {
-                                    crate::active_storage::probe(destination.clone(), required)
-                                        .await
-                                }
-                                Err(message) => {
-                                    crate::active_storage::Observation::Unknown(message)
-                                }
-                            };
-                            observations.insert(destination.clone(), observation);
+                        if !observations.contains_key(&probe_key) {
+                            let observation =
+                                crate::active_storage::probe(destination, required).await;
+                            observations.insert(probe_key.clone(), observation);
                         }
-                        let observation = &observations[&destination];
+                        let observation = &observations[&probe_key];
                         let decision = storage_monitor.observe(
                             &record.id,
                             active,
@@ -9504,7 +9647,7 @@ async fn run_queue_dispatcher(
                                     .ok()
                                     .and_then(|jobs| jobs.get(&record.id).cloned());
                                 if let Some(control) = control {
-                                    match store.request_active_pause(&record.id, now()).await {
+                                    match store.request_storage_pause(&record.id, now()).await {
                                         Ok(true) => {
                                             storage_monitor.mark_paused(&record.id);
                                             control.send_replace(JobSignal::Pause);
@@ -9522,16 +9665,23 @@ async fn run_queue_dispatcher(
                         } else if record.status == "Paused"
                             && other_policies_allow
                             && matches!(observation, crate::active_storage::Observation::Available)
-                            && (matches!(decision, crate::active_storage::Decision::Resume)
-                                || policy_owned)
+                            && (owned || policy_owned)
                         {
-                            match store.resume_download(&record.id, now()).await {
-                                Ok(Some(_)) => {
+                            let resumed = if owned {
+                                store.resume_storage_download(&record.id, now()).await
+                            } else {
+                                store
+                                    .resume_download(&record.id, now())
+                                    .await
+                                    .map(|row| row.is_some())
+                            };
+                            match resumed {
+                                Ok(true) => {
                                     storage_monitor.forget(&record.id);
                                     policy_paused.remove(&record.id);
                                     let _ = events.send(UiEvent::Refresh);
                                 }
-                                Ok(None) => {}
+                                Ok(false) => {}
                                 Err(error) => {
                                     error!(%error, job_id = %record.id, "resume policy-paused download")
                                 }
@@ -9928,7 +10078,7 @@ async fn run_queue_dispatcher(
             || battery_blocked
             || (queue_window.is_some_and(|window| window.pause_active()) && !workers.is_empty())
             || !policy_paused.is_empty()
-            || storage_monitor.has_owned_pauses()
+            || !storage_paused.is_empty()
             || scheduled_window_enabled
             || store.load_quiet_policy().await.map(|policy| policy.enabled()).unwrap_or(false)
             || (network_policy.as_ref().is_some_and(|policy| policy.enabled())
@@ -10207,7 +10357,15 @@ async fn run_download_job(
                 {
                     active.updated_at = now();
                     let reason = crate::smart_retry::FailureKind::DiskFull.guidance().to_owned();
-                    match store.pause_for_storage_error(active.clone(), reason.clone()).await {
+                    let required = crate::disk_space::required_space(estimate, media);
+                    match store
+                        .pause_for_storage_requirement(
+                            active.clone(),
+                            reason.clone(),
+                            Some(required),
+                        )
+                        .await
+                    {
                         Ok(true) => {
                             let _ = events.send(UiEvent::Refresh);
                             let _ = events.send(UiEvent::Status(reason));

@@ -760,19 +760,111 @@ impl Store {
         record: DownloadRecord,
         reason: String,
     ) -> Result<bool> {
+        self.pause_for_storage_requirement(record, reason, None).await
+    }
+
+    /// A known threshold permits automatic recovery after a fresh space check.
+    /// Unknown engine failures require an explicit user resume.
+    pub async fn pause_for_storage_requirement(
+        &self,
+        record: DownloadRecord,
+        reason: String,
+        required_free_bytes: Option<u64>,
+    ) -> Result<bool> {
+        let required = required_free_bytes
+            .map(|bytes| i64::try_from(bytes).context("storage requirement exceeds SQLite range"))
+            .transpose()?;
         let store = self.clone();
         tokio::task::spawn_blocking(move || {
-            store.with_connection(|connection| {
-                let affected = connection.execute(
+            store.with_connection_mut(|connection| {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let affected = transaction.execute(
                     "UPDATE downloads SET status = 'Paused', error = :reason,
                          speed_bytes_per_second = NULL, eta_seconds = NULL, next_retry_at = NULL,
                          updated_at = :updated
                      WHERE id = :id AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
                     named_params! { ":id": record.id, ":reason": reason, ":updated": record.updated_at },
                 )?;
+                if affected == 1 {
+                    transaction.execute(
+                        "INSERT OR REPLACE INTO storage_pause_ownership (download_id, required_free_bytes) VALUES (?1, ?2)",
+                        rusqlite::params![record.id, required],
+                    )?;
+                }
+                transaction.commit()?;
                 Ok(affected == 1)
             })
         }).await.context("join storage pause write")?
+    }
+
+    /// Claim a storage-policy pause only if this request changes an active row.
+    pub async fn request_storage_pause(&self, id: &str, updated_at: i64) -> Result<bool> {
+        let store = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection_mut(|connection| {
+                let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let affected = transaction.execute(
+                    "UPDATE downloads SET status = 'Pausing', updated_at = ?2
+                     WHERE id = ?1 AND status IN ('Analyzing', 'Downloading', 'Post-processing')",
+                    rusqlite::params![id, updated_at],
+                )?;
+                if affected == 1 {
+                    transaction.execute(
+                        "INSERT OR REPLACE INTO storage_pause_ownership (download_id, required_free_bytes) VALUES (?1, 0)",
+                        [&id],
+                    )?;
+                }
+                transaction.commit()?;
+                Ok(affected == 1)
+            })
+        }).await.context("join storage pause request")?
+    }
+
+    /// Minimum free bytes required by each automatically recoverable storage pause.
+    pub async fn storage_pause_requirements(&self) -> Result<HashMap<String, u64>> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let mut statement = connection.prepare(
+                    "SELECT p.download_id, p.required_free_bytes FROM storage_pause_ownership p
+                     JOIN downloads d ON d.id = p.download_id
+                     WHERE d.status = 'Paused' AND p.required_free_bytes >= 0",
+                )?;
+                let rows = statement.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+            })
+        })
+        .await
+        .context("join storage requirements lookup")?
+    }
+
+    /// Resume only a still-owned storage pause. The status trigger removes ownership.
+    pub async fn resume_storage_download(&self, id: &str, updated_at: i64) -> Result<bool> {
+        let store = self.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let affected = connection.execute(
+                    "UPDATE downloads
+                     SET status = CASE WHEN scheduled_at IS NOT NULL AND scheduled_at > ?2
+                             THEN 'Waiting for schedule' ELSE 'Queued' END,
+                         scheduled_at = CASE WHEN scheduled_at IS NOT NULL AND scheduled_at > ?2
+                             THEN scheduled_at ELSE NULL END,
+                         error = NULL, next_retry_at = NULL, updated_at = ?2
+                     WHERE id = ?1 AND status = 'Paused'
+                       AND EXISTS (SELECT 1 FROM storage_pause_ownership
+                                   WHERE download_id = ?1 AND required_free_bytes IS NOT NULL
+                                     AND required_free_bytes >= 0)",
+                    rusqlite::params![id, updated_at],
+                )?;
+                Ok(affected == 1)
+            })
+        })
+        .await
+        .context("join storage resume")?
     }
 
     /// Completes an active pause after the yt-dlp process tree has stopped.

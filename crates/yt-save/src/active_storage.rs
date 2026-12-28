@@ -110,10 +110,6 @@ pub struct StorageMonitor {
 }
 
 impl StorageMonitor {
-    pub fn has_owned_pauses(&self) -> bool {
-        !self.owned_pauses.is_empty()
-    }
-
     pub fn retain_existing(&mut self, ids: &HashSet<&str>) {
         self.failures.retain(|id, _| ids.contains(id.as_str()));
         self.owned_pauses.retain(|id| ids.contains(id.as_str()));

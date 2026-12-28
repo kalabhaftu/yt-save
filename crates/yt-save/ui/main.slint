@@ -104,14 +104,14 @@ component ActionButton inherits Rectangle {
     height: root.button-height;
     min-width: root.button-min-width;
     border-radius: 10px;
-    background: primary ? AccessibilityTheme.surface(#7968ff) : AccessibilityTheme.surface(#232638);
+    background: primary ? AccessibilityTheme.primary-surface() : AccessibilityTheme.surface(#232638);
     opacity: is-enabled ? 1 : 0.45;
     border-width: keyboard-focus.has-focus ? 2px : (primary ? 0px : 1px);
     border-color: keyboard-focus.has-focus ? AccessibilityTheme.outline(#c5bfff) : AccessibilityTheme.outline(#34384d);
 
     Text {
         text: label;
-        color: AccessibilityTheme.foreground(#ffffff);
+        color: primary ? #ffffff : AccessibilityTheme.foreground(#ffffff);
         font-size: 14px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -155,6 +155,7 @@ export component MainWindow inherits Window {
     in-out property <bool> workflow-notify: true;
     callback workflow-policy-save-requested(bool, bool, bool);
     callback accessibility-save-requested(bool, bool);
+    callback theme-save-requested(string, string);
     pure function settings-match(keywords: string) -> bool {
         return root.settings-search == "" || keywords.to-lowercase().replace-all(root.settings-search.to-lowercase(), "") != keywords.to-lowercase();
     }
@@ -361,6 +362,10 @@ export component MainWindow inherits Window {
     in-out property <string> library-collection-filter: "All collections";
     in property <[string]> library-collection-names: ["All collections"];
     in property <[LibraryCollectionRow]> library-collection-rows: [];
+    in property <string> library-selected-collection-id: "";
+    in-out property <string> library-collection-notes: "";
+    in-out property <string> library-collection-tags: "";
+    in-out property <string> library-collection-search: "";
     in-out property <string> library-organize-id: "";
     in-out property <string> library-collection-name: "";
     in-out property <string> library-sort: "Newest first";
@@ -452,6 +457,7 @@ export component MainWindow inherits Window {
     callback clipboard-quiet-hours-requested(bool, string, string);
     callback after-queue-save-requested(bool, bool, bool, string);
     callback yt-dlp-update-requested();
+    callback deno-update-requested();
     callback app-update-channel-requested(string);
     callback app-update-check-requested();
     callback app-update-download-requested();
@@ -499,6 +505,8 @@ export component MainWindow inherits Window {
     callback library-collection-delete-requested(string);
     callback library-collection-open-requested(string);
     callback library-collection-member-requested(string, string, bool);
+    callback library-collection-annotations-requested(string, string, string);
+    callback library-collection-search-requested(string);
     callback library-sort-requested(string);
     callback library-view-requested(bool);
     callback library-refresh-requested();
@@ -631,6 +639,9 @@ export component MainWindow inherits Window {
     }
     changed library-collection-filter => {
         root.library-collection-filter-requested(root.library-collection-filter);
+    }
+    changed library-collection-search => {
+        root.library-collection-search-requested(root.library-collection-search);
     }
 
     changed library-sort => {
@@ -813,7 +824,7 @@ export component MainWindow inherits Window {
                                 background: AccessibilityTheme.surface(#171b28);
                                 border-width: 1px;
                                 border-color: AccessibilityTheme.outline(#282d40);
-                                height: 150px;
+                                height: 185px;
 
                                 VerticalLayout {
                                     padding: 12px;
@@ -827,11 +838,18 @@ export component MainWindow inherits Window {
                                         vertical-stretch: 1;
                                     }
                                     ActionButton {
-                                        label: root.yt-dlp-update-in-progress ? "Checking…" : "Check & install";
+                                        label: root.yt-dlp-update-in-progress ? "Updating tools…" : "Update yt-dlp";
                                         is-enabled: !root.yt-dlp-update-in-progress;
                                         button-height: 28px;
                                         button-min-width: 150px;
                                         clicked => { root.yt-dlp-update-requested(); }
+                                    }
+                                    ActionButton {
+                                        label: "Update Deno";
+                                        is-enabled: !root.yt-dlp-update-in-progress;
+                                        button-height: 28px;
+                                        button-min-width: 150px;
+                                        clicked => { root.deno-update-requested(); }
                                     }
                                 }
                             }
@@ -1108,6 +1126,33 @@ export component MainWindow inherits Window {
                             button-height: 30px;
                             is-enabled: root.library-collection-filter != "All collections";
                             clicked => { root.library-collection-delete-requested(root.library-collection-filter); }
+                        }
+                    }
+                    LineEdit {
+                        text <=> root.library-collection-search;
+                        placeholder-text: "Search collections by name, notes or tags";
+                    }
+                    if root.library-selected-collection-id != "" : Rectangle {
+                        height: 144px;
+                        background: AccessibilityTheme.surface(#151925);
+                        border-radius: 10px;
+                        VerticalLayout {
+                            padding: 10px;
+                            spacing: 4px;
+                            Text { text: "Selected collection · Notes & tags"; color: AccessibilityTheme.foreground(#e4e6ef); font-size: 13px; font-weight: 600; }
+                            TextEdit { text <=> root.library-collection-notes; height: 52px; }
+                            HorizontalLayout {
+                                height: 30px;
+                                spacing: 6px;
+                                LineEdit { text <=> root.library-collection-tags; placeholder-text: "Comma-separated tags"; horizontal-stretch: 1; }
+                                ActionButton {
+                                    label: "Save";
+                                    primary: true;
+                                    button-height: 30px;
+                                    button-min-width: 64px;
+                                    clicked => { root.library-collection-annotations-requested(root.library-selected-collection-id, root.library-collection-notes, root.library-collection-tags); }
+                                }
+                            }
                         }
                     }
                     if root.library-organize-id != "" : Rectangle {
@@ -1935,9 +1980,14 @@ export component MainWindow inherits Window {
                             Text { text: "Fingerprinting reads the entire output file. Verification failures are always reported."; color: AccessibilityTheme.foreground(#aab2c8); wrap: word-wrap; }
                             ActionButton { label: "Save workflow"; clicked => { root.workflow-policy-save-requested(root.workflow-probe-media, root.workflow-local-sha256, root.workflow-notify); } }
                         }
-                        if root.settings-match("accessibility high contrast reduced motion animation visual display") : VerticalLayout {
+                        if root.settings-match("accessibility high contrast reduced motion animation visual display theme color mode light dark accent palette") : VerticalLayout {
                             spacing: 8px;
-                            Text { text: "Accessibility"; color: AccessibilityTheme.foreground(#c2baff); font-size: 17px; font-weight: 600; }
+                            Text { text: "Appearance and accessibility"; color: AccessibilityTheme.foreground(#c2baff); font-size: 17px; font-weight: 600; }
+                            Text { text: "Color mode"; color: AccessibilityTheme.foreground(#aab2c8); }
+                            ComboBox { model: ["Dark", "Light"]; current-value <=> AccessibilityTheme.color-mode; }
+                            Text { text: "Accent color"; color: AccessibilityTheme.foreground(#aab2c8); }
+                            ComboBox { model: ["Violet", "Blue", "Teal", "Rose"]; current-value <=> AccessibilityTheme.accent-color; }
+                            ActionButton { label: "Save appearance"; clicked => { root.theme-save-requested(AccessibilityTheme.color-mode, AccessibilityTheme.accent-color); } }
                             CheckBox { text: "High contrast"; checked: AccessibilityTheme.high-contrast; toggled => { AccessibilityTheme.high-contrast = self.checked; root.accessibility-save-requested(AccessibilityTheme.high-contrast, AccessibilityTheme.reduced-motion); } }
                             CheckBox { text: "Reduce motion"; checked: AccessibilityTheme.reduced-motion; toggled => { AccessibilityTheme.reduced-motion = self.checked; root.accessibility-save-requested(AccessibilityTheme.high-contrast, AccessibilityTheme.reduced-motion); } }
                         }
@@ -1949,7 +1999,7 @@ export component MainWindow inherits Window {
                             ActionButton { label: "Export portable configuration"; clicked => { root.export-configuration-requested(); } }
                             ActionButton { label: "Import portable configuration"; clicked => { root.show-settings = false; root.confirm-configuration-import = true; } }
                         }
-                        if root.settings-search != "" && !root.settings-match("downloads folder destination organization site folders filename output pattern collision duplicates priority") && !root.settings-match("media video audio quality codec container format metadata artwork thumbnail subtitles captions chapters") && !root.settings-match("queue concurrency parallel downloads fragments retries network bandwidth speed metered battery disk storage free space schedule quiet mode limits") && !root.settings-match("clipboard history monitoring privacy tray minimize close notifications keyboard shortcuts command palette windows startup launch login") && !root.settings-match("workflow completion verification integrity probe media local sha256 checksum hash notification notify") && !root.settings-match("accessibility high contrast reduced motion animation visual display") && !root.settings-match("backup restore export import configuration settings database portable") : Text {
+                        if root.settings-search != "" && !root.settings-match("downloads folder destination organization site folders filename output pattern collision duplicates priority") && !root.settings-match("media video audio quality codec container format metadata artwork thumbnail subtitles captions chapters") && !root.settings-match("queue concurrency parallel downloads fragments retries network bandwidth speed metered battery disk storage free space schedule quiet mode limits") && !root.settings-match("clipboard history monitoring privacy tray minimize close notifications keyboard shortcuts command palette windows startup launch login") && !root.settings-match("workflow completion verification integrity probe media local sha256 checksum hash notification notify") && !root.settings-match("accessibility high contrast reduced motion animation visual display theme color mode light dark accent palette") && !root.settings-match("backup restore export import configuration settings database portable") : Text {
                             text: "No matching settings. Try another search.";
                             color: AccessibilityTheme.foreground(#aab2c8);
                         }

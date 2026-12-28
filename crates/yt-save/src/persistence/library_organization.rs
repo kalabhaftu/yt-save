@@ -8,6 +8,8 @@ pub struct LibraryCollection {
     pub id: String,
     pub name: String,
     pub member_count: usize,
+    pub notes: String,
+    pub tags: String,
 }
 
 pub(super) fn initialize(connection: &Connection) -> Result<()> {
@@ -22,6 +24,10 @@ pub(super) fn initialize(connection: &Connection) -> Result<()> {
             collection_id TEXT NOT NULL REFERENCES library_collections(id) ON DELETE CASCADE,
             download_id TEXT NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
             PRIMARY KEY (collection_id, download_id)
+         );
+         CREATE TABLE IF NOT EXISTS library_collection_annotations (
+            collection_id TEXT PRIMARY KEY REFERENCES library_collections(id) ON DELETE CASCADE,
+            notes TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL
          );",
     )?;
     Ok(())
@@ -90,9 +96,11 @@ impl Store {
         tokio::task::spawn_blocking(move || {
             store.with_connection(|connection| {
                 let mut statement = connection.prepare(
-                    "SELECT c.id, c.name, count(m.download_id) FROM library_collections c
+                    "SELECT c.id, c.name, count(m.download_id), coalesce(a.notes, ''), coalesce(a.tags, '')
+                 FROM library_collections c
                  LEFT JOIN library_collection_members m ON m.collection_id = c.id
-                 GROUP BY c.id, c.name ORDER BY c.name COLLATE NOCASE, c.id",
+                 LEFT JOIN library_collection_annotations a ON a.collection_id = c.id
+                 GROUP BY c.id, c.name, a.notes, a.tags ORDER BY c.name COLLATE NOCASE, c.id",
                 )?;
                 let collections = statement
                     .query_map([], |row| {
@@ -100,6 +108,8 @@ impl Store {
                             id: row.get(0)?,
                             name: row.get(1)?,
                             member_count: row.get::<_, i64>(2)? as usize,
+                            notes: row.get(3)?,
+                            tags: row.get(4)?,
                         })
                     })?
                     .collect::<rusqlite::Result<_>>()?;
@@ -142,6 +152,34 @@ impl Store {
         })
         .await
         .context("Join collection removal")?
+    }
+
+    /// Returns false if the collection was deleted or a newer write already exists.
+    pub async fn set_library_collection_annotations(
+        &self,
+        id: String,
+        notes: String,
+        tags: String,
+        updated_at: i64,
+    ) -> Result<bool> {
+        let (notes, tags) = crate::model::normalize_download_annotations(&notes, &tags)
+            .map_err(anyhow::Error::msg)?;
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let changed = connection.execute(
+                    "INSERT INTO library_collection_annotations (collection_id, notes, tags, updated_at)
+                     SELECT id, ?2, ?3, ?4 FROM library_collections WHERE id = ?1
+                     ON CONFLICT(collection_id) DO UPDATE SET notes = excluded.notes,
+                         tags = excluded.tags, updated_at = excluded.updated_at
+                     WHERE library_collection_annotations.updated_at <= excluded.updated_at",
+                    rusqlite::params![id, notes, tags, updated_at],
+                )?;
+                Ok(changed > 0)
+            })
+        })
+        .await
+        .context("Join collection annotation write")?
     }
 
     pub async fn library_collection_members(&self, collection: String) -> Result<HashSet<String>> {
@@ -229,6 +267,60 @@ mod tests {
         assert!(store.library_collection_members(collection).await.unwrap().is_empty());
         assert!(store.library_favorite_ids().await.unwrap().contains("item"));
         assert!(store.set_library_favorite("missing".into(), true).await.is_err());
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn collection_annotations_are_validated_persisted_and_cascaded() {
+        let dir =
+            std::env::temp_dir().join(format!("yt-save-collection-notes-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(dir.join("state.sqlite")).unwrap();
+        let id = store.create_library_collection("Music".into()).await.unwrap();
+        assert!(
+            store
+                .set_library_collection_annotations(
+                    id.clone(),
+                    "  Live recordings  ".into(),
+                    "Jazz, jazz, Live".into(),
+                    20,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .set_library_collection_annotations(id.clone(), "old".into(), "".into(), 10,)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .set_library_collection_annotations(id.clone(), "x".repeat(4001), "".into(), 30,)
+                .await
+                .is_err()
+        );
+        assert!(
+            !store
+                .set_library_collection_annotations("missing".into(), "".into(), "".into(), 30,)
+                .await
+                .unwrap()
+        );
+        let collections = store.library_collections().await.unwrap();
+        assert_eq!(collections[0].notes, "Live recordings");
+        assert_eq!(collections[0].tags, "Jazz, Live");
+        store.delete_library_collection(id.clone()).await.unwrap();
+        store
+            .with_connection(|connection| {
+                let count: i64 = connection.query_row(
+                    "SELECT count(*) FROM library_collection_annotations WHERE collection_id = ?1",
+                    [&id],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 0);
+                Ok(())
+            })
+            .unwrap();
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }

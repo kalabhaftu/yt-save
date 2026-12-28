@@ -17,6 +17,7 @@ mod battery_policy;
 mod clipboard_monitor;
 mod command_palette;
 mod cookie_auth;
+mod deno_update;
 mod dependencies;
 mod disk_policy;
 mod disk_space;

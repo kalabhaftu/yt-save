@@ -10,12 +10,7 @@ pub(crate) fn check_available_space(
     estimated: Option<u64>,
     media: bool,
 ) -> Result<(), String> {
-    let estimate = estimated.unwrap_or(0);
-    let required = if media {
-        estimate.saturating_mul(2).saturating_add(64 * MIB)
-    } else {
-        estimate.saturating_add(8 * MIB)
-    };
+    let required = required_space(estimated, media);
     if available < required {
         let detail = if estimated.is_some() {
             "the estimated output and processing reserve"
@@ -27,6 +22,16 @@ pub(crate) fn check_available_space(
         ));
     }
     Ok(())
+}
+
+/// The same threshold must be used when a preflight pause is recovered.
+pub(crate) fn required_space(estimated: Option<u64>, media: bool) -> u64 {
+    let estimate = estimated.unwrap_or(0);
+    if media {
+        estimate.saturating_mul(2).saturating_add(64 * MIB)
+    } else {
+        estimate.saturating_add(8 * MIB)
+    }
 }
 
 /// Bytes available to the current user on the destination's filesystem.

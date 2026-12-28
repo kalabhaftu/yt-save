@@ -48,11 +48,13 @@ mod storage_profiles;
 mod subscription_dashboard;
 mod subscriptions;
 mod subtitle_preferences;
+mod theme_preferences;
 mod workflow_policy;
 
 pub use download_sessions::DownloadSessionSettings;
 pub use library_organization::LibraryCollection;
 pub use session_annotations::SessionAnnotation;
+pub use theme_preferences::{AccentColor, ColorMode};
 
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 1;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
@@ -253,6 +255,18 @@ impl Store {
                     chapter_paths TEXT NOT NULL DEFAULT '[]',
                     verification_summary TEXT
                  );
+                 CREATE TABLE IF NOT EXISTS storage_pause_ownership (
+                    download_id TEXT PRIMARY KEY NOT NULL
+                       REFERENCES downloads(id) ON DELETE CASCADE,
+                    required_free_bytes INTEGER
+                 );
+                 CREATE TRIGGER IF NOT EXISTS clear_storage_pause_ownership
+                    AFTER UPDATE OF status ON downloads
+                    WHEN OLD.status <> NEW.status
+                       AND NOT (OLD.status = 'Pausing' AND NEW.status = 'Paused')
+                    BEGIN
+                       DELETE FROM storage_pause_ownership WHERE download_id = NEW.id;
+                    END;
                  CREATE TABLE IF NOT EXISTS media_archive (
                     media_identity TEXT NOT NULL,
                     variant TEXT NOT NULL,
@@ -312,6 +326,19 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS idx_playlist_subscription_entries_pending
                     ON playlist_subscription_entries(subscription_id, state, available);",
             )?;
+            let has_storage_requirement = {
+                let mut statement = connection.prepare("PRAGMA table_info(storage_pause_ownership)")?;
+                let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+                columns.collect::<rusqlite::Result<Vec<_>>>()?.iter()
+                    .any(|name| name == "required_free_bytes")
+            };
+            if !has_storage_requirement {
+                // Older ownership records lack a trustworthy threshold. Require
+                // manual resume for those records after migration.
+                connection.execute_batch(
+                    "ALTER TABLE storage_pause_ownership ADD COLUMN required_free_bytes INTEGER;"
+                )?;
+            }
             download_sessions::initialize(connection)?;
             session_annotations::initialize(connection)?;
             library_organization::initialize(connection)?;

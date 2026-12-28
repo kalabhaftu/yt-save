@@ -2,14 +2,46 @@
 export global AccessibilityTheme {
     in-out property <bool> high-contrast: false;
     in-out property <bool> reduced-motion: false;
+    in-out property <string> color-mode: "Dark";
+    in-out property <string> accent-color: "Violet";
+
+    // The existing palette uses violet for interactive accents. Keep neutral
+    // surfaces separate from accents when converting to the light palette.
+    public pure function is-accent(base: color) -> bool {
+        return base.blue > 110 && base.blue > base.green + 20 && base.red + 4 >= base.green;
+    }
+    public pure function accent(light: bool) -> color {
+        return accent-color == "Blue" ? (light ? #2457b8 : #719fff)
+            : accent-color == "Teal" ? (light ? #006b68 : #5bd6c7)
+            : accent-color == "Rose" ? (light ? #a22e61 : #f58ab6)
+            : (light ? #5542b7 : #a99bff);
+    }
+    public pure function primary-surface() -> color {
+        return high-contrast ? #24476c : accent(true);
+    }
 
     public pure function foreground(base: color) -> color {
-        return high-contrast ? #ffffff : base;
+        return high-contrast ? #ffffff
+            : is-accent(base) ? accent(color-mode == "Light")
+            : color-mode != "Light" ? base
+            : base.red > base.blue + 25 ? #80501b
+            : base.green > base.red + 25 ? #176848
+            : base.red + base.green + base.blue < 480 ? #48546a
+            : #202638;
     }
     public pure function surface(base: color) -> color {
-        return high-contrast ? (base.blue > 120 && base.blue > base.red + 20 ? #24476c : #000000) : base;
+        return high-contrast ? (base.blue > 120 && base.blue > base.red + 20 ? #24476c : #000000)
+            : is-accent(base) ? (color-mode == "Light"
+                ? (accent-color == "Blue" ? #dce8ff : accent-color == "Teal" ? #d7f0eb : accent-color == "Rose" ? #f9dfe9 : #e8e4ff)
+                : accent(false).darker(0.55))
+            : color-mode != "Light" ? base
+            : base.red + base.green + base.blue < 55 ? #f8f9fc
+            : base.red + base.green + base.blue < 105 ? #eef0f6
+            : #e2e5ef;
     }
     public pure function outline(base: color) -> color {
-        return high-contrast ? #ffffff : base;
+        return high-contrast ? #ffffff
+            : is-accent(base) ? accent(color-mode == "Light")
+            : color-mode == "Light" ? #9ba4b6 : base;
     }
 }

@@ -435,6 +435,33 @@ fn queue_rows_show_execution_positions_and_only_report_known_remaining_sizes() {
 }
 
 #[test]
+fn processing_estimate_requires_observations_and_known_work() {
+    let mut record = DownloadRecord::queued("eta".into(), "https://example.test/a".into(), 1);
+    record.status = "Downloading".into();
+    record.total_bytes = Some(120_000);
+    record.speed_bytes_per_second = Some(1000.0);
+    let mut estimates = HashMap::new();
+    assert!(
+        !queue_summary_with_processing(std::slice::from_ref(&record), &estimates)
+            .contains("including processing")
+    );
+    estimates.insert(
+        "video",
+        crate::processing_history::ProcessingEstimate {
+            lower_seconds: 30,
+            upper_seconds: 90,
+            samples: 5,
+        },
+    );
+    assert!(
+        queue_summary_with_processing(std::slice::from_ref(&record), &estimates)
+            .contains("including processing")
+    );
+    record.total_bytes = None;
+    assert!(!queue_summary_with_processing(&[record], &estimates).contains("including processing"));
+}
+
+#[test]
 fn queue_transfer_estimate_requires_observed_speed_and_known_sizes() {
     let mut active = DownloadRecord::queued("active".into(), "https://example.test/a".into(), 1);
     active.status = "Downloading".into();
@@ -736,6 +763,7 @@ async fn startup_requeues_saved_and_interrupted_downloads() {
     let temp_dir = std::env::temp_dir().join(format!("yt-save-test-{}", Uuid::new_v4()));
     let store = Store::open(temp_dir.join("state.sqlite3")).unwrap();
     let saved_presets = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: false,
         embed_thumbnail: false,

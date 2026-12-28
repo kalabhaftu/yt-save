@@ -35,6 +35,7 @@ mod media_archive;
 mod network_policy;
 mod playlist_snapshots;
 mod portable_config;
+mod processing_history;
 mod queue_rules;
 mod queue_window;
 mod quiet_policy;

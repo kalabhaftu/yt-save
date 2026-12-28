@@ -8,7 +8,7 @@ async fn named_presets_preserve_folder_rules_and_legacy_presets_inherit() {
     let saved = store
         .save_named_download_preset(
             "Folders".into(),
-            DownloadPresets::default(),
+            DownloadPresets { priority: 1, ..Default::default() },
             "en".into(),
             SubtitleFormat::Vtt,
             false,
@@ -22,13 +22,36 @@ async fn named_presets_preserve_folder_rules_and_legacy_presets_inherit() {
         .unwrap();
     assert_eq!(saved[0].organize_media_folders, Some(true));
     assert_eq!(saved[0].group_downloads_by_site, Some(false));
+    assert_eq!(saved[0].presets.priority, 1);
     let mut legacy = serde_json::to_value(&saved[0]).unwrap();
     let fields = legacy.as_object_mut().unwrap();
     fields.remove("organize_media_folders");
     fields.remove("group_downloads_by_site");
+    fields.get_mut("presets").unwrap().as_object_mut().unwrap().remove("priority");
     let restored: NamedDownloadPreset = serde_json::from_value(legacy).unwrap();
     assert_eq!(restored.organize_media_folders, None);
     assert_eq!(restored.group_downloads_by_site, None);
+    assert_eq!(restored.presets.priority, 0);
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn download_priority_persists_and_rejects_stale_writes() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(directory.join("state.sqlite")).unwrap();
+    assert_eq!(store.load_download_presets().await.unwrap().priority, 0);
+    store
+        .set_download_presets(DownloadPresets { priority: 1, ..Default::default() }, 20)
+        .await
+        .unwrap();
+    store.set_download_presets(DownloadPresets::default(), 10).await.unwrap();
+    assert_eq!(store.load_download_presets().await.unwrap().priority, 1);
+    store
+        .set_download_presets(DownloadPresets { priority: 42, ..Default::default() }, 30)
+        .await
+        .unwrap();
+    assert_eq!(store.load_download_presets().await.unwrap().priority, 0);
     drop(store);
     std::fs::remove_dir_all(directory).unwrap();
 }
@@ -334,6 +357,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
     let store = Store::open(db_path.clone()).unwrap();
     assert_eq!(store.load_download_presets().await.unwrap(), DownloadPresets::default());
     let audio_presets = DownloadPresets {
+        priority: 0,
         split_chapters: true,
         embed_metadata: true,
         embed_thumbnail: false,
@@ -360,6 +384,7 @@ async fn download_presets_round_trip_and_unknown_settings_fall_back_independentl
         DownloadPresets { download_speed_limit_bytes_per_second: 2_000_000, ..audio_presets };
     assert_eq!(store.load_download_presets().await.unwrap(), audio_presets_with_speed);
     let presets = DownloadPresets {
+        priority: 0,
         embed_thumbnail: false,
         split_chapters: false,
         embed_metadata: false,
@@ -450,6 +475,7 @@ async fn older_preset_save_does_not_overwrite_newer_speed_limit_or_job_snapshot(
     store.set_download_speed_limit(newer_speed_limit, 20).await.unwrap();
 
     let older_enqueue_presets = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: false,
         embed_thumbnail: false,
@@ -601,6 +627,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     let db_path = temp_dir.join("state.sqlite");
     let store = Store::open(db_path.clone()).unwrap();
     let job_presets = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: true,
         embed_thumbnail: false,
@@ -628,6 +655,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     job.collision_policy = job_presets.collision_policy;
     store.save_download(job).await.unwrap();
     let resume_presets = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: false,
         embed_thumbnail: false,
@@ -660,6 +688,7 @@ async fn changing_form_presets_does_not_rewrite_existing_jobs_retries_or_resumes
     store.save_download(paused_job).await.unwrap();
 
     let current_form = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: true,
         embed_thumbnail: false,

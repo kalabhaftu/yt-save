@@ -1447,11 +1447,12 @@ where
     } else if let Some(event) = crate::postprocess::parse_line(line) {
         on_progress(ProgressUpdate {
             status: Some(format!(
-                "postprocess:{}",
+                "{}:{}",
                 match event.phase {
-                    crate::postprocess::Phase::Started => event.stage.label(),
-                    crate::postprocess::Phase::Finished => "Post-processing",
-                }
+                    crate::postprocess::Phase::Started => "postprocess-start",
+                    crate::postprocess::Phase::Finished => "postprocess-finish",
+                },
+                event.stage.label()
             )),
             ..ProgressUpdate::default()
         });

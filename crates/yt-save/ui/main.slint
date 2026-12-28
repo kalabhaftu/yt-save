@@ -135,6 +135,21 @@ export component MainWindow inherits Window {
     background: #0c0e15;
 
     in-out property <bool> palette-open: false;
+    in-out property <bool> show-settings: false;
+    in-out property <string> settings-search: "";
+    in-out property <bool> high-priority: false;
+    callback download-priority-default-requested(bool);
+    pure function settings-match(keywords: string) -> bool {
+        return root.settings-search == "" || keywords.to-lowercase().replace-all(root.settings-search.to-lowercase(), "") != keywords.to-lowercase();
+    }
+    function open-settings() {
+        root.show-library = false;
+        root.show-subscriptions = false;
+        root.show-inbox = false;
+        root.show-sessions = false;
+        root.settings-search = "";
+        root.show-settings = true;
+    }
     in-out property <string> palette-query: "";
     in property <[PaletteCommand]> palette-commands: [];
     callback palette-query-changed(string);
@@ -683,14 +698,14 @@ export component MainWindow inherits Window {
                     Rectangle {
                         height: 42px;
                         border-radius: 9px;
-                        background: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions ? #23243a : #171b28;
+                        background: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions && !root.show-settings ? #23243a : #171b28;
                         HorizontalLayout {
                             padding-left: 12px;
                             spacing: 10px;
                             Text { text: "↓"; color: #a79aff; font-size: 18px; vertical-alignment: center; }
-                            Text { text: "Downloads"; color: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                            Text { text: "Downloads"; color: !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions && !root.show-settings ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = false; root.show-sessions = false; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = false; root.show-sessions = false; root.show-settings = false; } }
                     }
 
                     Rectangle {
@@ -703,7 +718,7 @@ export component MainWindow inherits Window {
                             Text { text: "▣"; color: #a79aff; font-size: 16px; vertical-alignment: center; }
                             Text { text: "Library"; color: root.show-library ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = true; root.show-subscriptions = false; root.show-sessions = false; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = true; root.show-subscriptions = false; root.show-sessions = false; root.show-settings = false; } }
                     }
 
                     Rectangle {
@@ -716,7 +731,7 @@ export component MainWindow inherits Window {
                             Text { text: "↻"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
                             Text { text: "Subscriptions"; color: root.show-subscriptions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = true; root.show-sessions = false; } }
+                        TouchArea { clicked => { root.show-inbox = false; root.show-library = false; root.show-subscriptions = true; root.show-sessions = false; root.show-settings = false; } }
                     }
 
                     Rectangle {
@@ -729,7 +744,7 @@ export component MainWindow inherits Window {
                             Text { text: "▤"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
                             Text { text: "Inbox"; color: root.show-inbox ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = true; root.show-sessions = false; root.inbox-opened(); } }
+                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = true; root.show-sessions = false; root.show-settings = false; root.inbox-opened(); } }
                     }
 
                     Rectangle {
@@ -742,7 +757,12 @@ export component MainWindow inherits Window {
                             Text { text: "+"; color: #a79aff; font-size: 17px; vertical-alignment: center; }
                             Text { text: "Sessions"; color: root.show-sessions ? #f4f2ff : #aab2c8; font-size: 14px; font-weight: 600; vertical-alignment: center; }
                         }
-                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = false; root.show-sessions = true; root.session-select-requested(root.session-selected-id); } }
+                        TouchArea { clicked => { root.show-library = false; root.show-subscriptions = false; root.show-inbox = false; root.show-sessions = true; root.show-settings = false; root.session-select-requested(root.session-selected-id); } }
+                    }
+                    ActionButton {
+                        label: "Settings";
+                        primary: root.show-settings;
+                        clicked => { root.open-settings(); settings-search-input.focus(); }
                     }
                     Rectangle { vertical-stretch: 1; }
 
@@ -1660,6 +1680,126 @@ export component MainWindow inherits Window {
                     apply-requested(id) => { root.session-apply-requested(id); root.show-sessions = false; }
                 }
 
+                settings-panel := ScrollView {
+                    visible: root.show-settings;
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: settings-content.preferred-height;
+                    settings-content := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        padding: 36px;
+                        spacing: 12px;
+                        Text { text: "Settings"; color: #f2f3f8; font-size: 27px; font-weight: 700; }
+                        settings-search-input := LineEdit {
+                            text <=> root.settings-search;
+                            placeholder-text: "Search settings";
+                            accessible-label: "Search settings";
+                            height: 38px;
+                        }
+                        if root.settings-match("downloads folder destination organization site folders filename output pattern collision duplicates priority") : VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Files and organization"; color: #c2baff; font-size: 17px; font-weight: 600; }
+                            Text { text: root.download-directory; color: #aab2c8; wrap: word-wrap; }
+                            ActionButton { label: "Choose download folder"; clicked => { root.choose-download-directory-requested(); } }
+                            CheckBox { text: "Separate Music and Videos folders"; checked: root.organize-media-folders; toggled => { root.organize-media-folders = self.checked; root.media-organization-changed(self.checked); } }
+                            CheckBox { text: "Group downloads by site"; checked: root.group-downloads-by-site; toggled => { root.group-downloads-by-site = self.checked; root.group-downloads-by-site-changed(self.checked); } }
+                            HorizontalLayout {
+                                LineEdit { text <=> root.filename-template; horizontal-stretch: 1; }
+                                ActionButton { label: "Save pattern"; clicked => { root.filename-template-save-requested(root.filename-template); } }
+                            }
+                            CheckBox { text: "Skip duplicate media"; checked: root.skip-duplicate-media; toggled => { root.skip-duplicate-media = self.checked; root.skip-duplicate-media-changed(self.checked); } }
+                            CheckBox { text: "High priority for new downloads"; checked: root.high-priority; toggled => { root.high-priority = self.checked; root.download-priority-default-requested(self.checked); } }
+                        }
+                        if root.settings-match("media video audio quality codec container format metadata artwork thumbnail subtitles captions chapters") : VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Media preferences"; color: #c2baff; font-size: 17px; font-weight: 600; }
+                            Text { text: "Video quality"; color: #aab2c8; }
+                            ComboBox { model: ["Best", "2160p / 4K", "1440p", "1080p", "720p", "480p", "360p", "Lowest"]; current-value <=> root.video-quality; }
+                            Text { text: "Video codec and container"; color: #aab2c8; }
+                            HorizontalLayout {
+                                ComboBox { model: ["Automatic", "H.264", "H.265", "VP9", "AV1"]; current-value: root.video-codec; selected(value) => { root.video-codec = value; root.video-output-preferences-changed(value, root.video-container); } }
+                                ComboBox { model: ["Automatic", "MP4", "MKV", "WebM"]; current-value: root.video-container; selected(value) => { root.video-container = value; root.video-output-preferences-changed(root.video-codec, value); } }
+                            }
+                            Text { text: "Audio format and quality"; color: #aab2c8; }
+                            HorizontalLayout {
+                                ComboBox { model: ["original", "mp3", "m4a", "opus", "aac", "alac", "flac", "vorbis", "wav"]; current-value <=> root.audio-format; }
+                                ComboBox { model: ["best", "320k", "192k", "128k"]; current-value <=> root.audio-quality; }
+                            }
+                            CheckBox { text: "Embed metadata"; checked: root.embed-metadata; toggled => { root.embed-metadata = self.checked; root.embed-metadata-changed(self.checked); } }
+                            CheckBox { text: "Embed audio artwork"; checked: root.embed-thumbnail; toggled => { root.embed-thumbnail = self.checked; root.embed-thumbnail-changed(self.checked); } }
+                            CheckBox { text: "Embed subtitles"; checked: root.embed-subtitles; toggled => { root.embed-subtitles = self.checked; root.embed-subtitles-changed(self.checked); } }
+                            CheckBox { text: "Split chapters"; checked: root.split-chapters; toggled => { root.split-chapters = self.checked; root.split-chapters-changed(self.checked); } }
+                            Text { text: "Subtitle languages"; color: #aab2c8; }
+                            LineEdit { text <=> root.subtitle-languages; }
+                            ComboBox { model: ["srt", "vtt"]; current-value <=> root.subtitle-format; }
+                            CheckBox { text: "Include automatic subtitles"; checked <=> root.include-auto-subtitles; }
+                        }
+                        if root.settings-match("queue concurrency parallel downloads fragments retries network bandwidth speed metered battery disk storage free space schedule quiet mode limits") : VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Queue and scheduling"; color: #c2baff; font-size: 17px; font-weight: 600; }
+                            Text { text: "Parallel downloads · per-site cap · fragments"; color: #aab2c8; }
+                            HorizontalLayout {
+                                ComboBox { model: ["1", "2", "3", "4", "5", "6", "7", "8"]; current-value <=> root.max-concurrent-downloads; }
+                                ComboBox { model: ["1", "2", "3", "4", "5", "6", "7", "8"]; current-value <=> root.max-concurrent-per-host; }
+                                ComboBox { model: ["1", "2", "3", "4", "5", "6", "7", "8"]; current-value <=> root.concurrent-fragments; }
+                            }
+                            CheckBox { text: "Daily start window"; checked <=> root.queue-window-enabled; }
+                            HorizontalLayout {
+                                LineEdit { text <=> root.queue-window-start; }
+                                LineEdit { text <=> root.queue-window-end; }
+                                ActionButton { label: "Save window"; clicked => { root.queue-window-save-requested(root.queue-window-enabled, root.queue-window-start, root.queue-window-end); } }
+                            }
+                            CheckBox { text: "Avoid metered networks"; checked <=> root.network-avoid-metered; }
+                            HorizontalLayout {
+                                LineEdit { text <=> root.network-preferred-profiles; placeholder-text: "Preferred network profiles"; horizontal-stretch: 1; }
+                                ActionButton { label: "Save network"; clicked => { root.network-policy-save-requested(root.network-avoid-metered, root.network-preferred-profiles); } }
+                            }
+                            Text { text: "Minimum free space (GiB)"; color: #aab2c8; }
+                            HorizontalLayout {
+                                LineEdit { text <=> root.disk-min-free-gib; }
+                                ActionButton { label: "Save limit"; clicked => { root.disk-policy-save-requested(root.disk-min-free-gib); } }
+                            }
+                            Text { text: "Pause on battery at or below (%)"; color: #aab2c8; }
+                            HorizontalLayout {
+                                LineEdit { text <=> root.battery-min-percent; }
+                                ActionButton { label: "Save battery limit"; clicked => { root.battery-save-requested(root.battery-min-percent); } }
+                            }
+                            Text { text: "Automatic retries"; color: #aab2c8; }
+                            ComboBox { model: ["Off", "1", "2", "3", "4", "5"]; current-value <=> root.auto-retry-attempts; }
+                            Text { text: "Per-download speed cap"; color: #aab2c8; }
+                            ComboBox { model: ["Unlimited", "250 KB/s", "500 KB/s", "1 MB/s", "2 MB/s", "5 MB/s", "10 MB/s", "25 MB/s", "50 MB/s"]; current-value <=> root.download-speed-limit; }
+                            ActionButton { label: "Edit advanced queue rules and storage profiles"; clicked => { root.show-settings = false; root.show-inbox = true; root.inbox-opened(); } }
+                        }
+                        if root.settings-match("clipboard history monitoring privacy tray minimize close notifications keyboard shortcuts command palette") : VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Desktop and privacy"; color: #c2baff; font-size: 17px; font-weight: 600; }
+                            CheckBox { text: "Monitor clipboard links"; checked: root.clipboard-monitoring-enabled; toggled => { root.clipboard-monitoring-requested(self.checked); } }
+                            CheckBox { text: "Close to tray"; checked: root.close-to-tray-enabled; toggled => { root.close-to-tray-requested(self.checked); } }
+                            CheckBox { text: "Minimize to tray"; checked: root.minimize-to-tray-enabled; toggled => { root.minimize-to-tray-requested(self.checked); } }
+                            Text { text: "Command palette shortcut"; color: #aab2c8; }
+                            HorizontalLayout {
+                                CheckBox { text: "Ctrl"; checked <=> root.palette-shortcut-control; }
+                                CheckBox { text: "Alt"; checked <=> root.palette-shortcut-alt; }
+                                CheckBox { text: "Shift"; checked <=> root.palette-shortcut-shift; }
+                                LineEdit { text <=> root.palette-shortcut-key; }
+                                ActionButton { label: "Save shortcut"; clicked => { root.palette-shortcut-save-requested(root.palette-shortcut-control, root.palette-shortcut-alt, root.palette-shortcut-shift, root.palette-shortcut-key); } }
+                            }
+                        }
+                        if root.settings-match("backup restore export import configuration settings database portable") : VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Backup and configuration"; color: #c2baff; font-size: 17px; font-weight: 600; }
+                            ActionButton { label: "Export database backup"; clicked => { root.export-database-backup-requested(); } }
+                            ActionButton { label: "Restore database backup"; clicked => { root.show-settings = false; root.confirm-database-restore = true; } }
+                            ActionButton { label: "Export portable configuration"; clicked => { root.export-configuration-requested(); } }
+                            ActionButton { label: "Import portable configuration"; clicked => { root.show-settings = false; root.confirm-configuration-import = true; } }
+                        }
+                        if root.settings-search != "" && !root.settings-match("downloads folder destination organization site folders filename output pattern collision duplicates priority") && !root.settings-match("media video audio quality codec container format metadata artwork thumbnail subtitles captions chapters") && !root.settings-match("queue concurrency parallel downloads fragments retries network bandwidth speed metered battery disk storage free space schedule quiet mode limits") && !root.settings-match("clipboard history monitoring privacy tray minimize close notifications keyboard shortcuts command palette") && !root.settings-match("backup restore export import configuration settings database portable") : Text {
+                            text: "No matching settings. Try another search.";
+                            color: #aab2c8;
+                        }
+                    }
+                }
                 if root.show-inbox : ScrollView {
                     vertical-stretch: 1;
                     content-width: self.visible-width;
@@ -1753,7 +1893,7 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                if !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions : VerticalLayout {
+                if !root.show-library && !root.show-subscriptions && !root.show-inbox && !root.show-sessions && !root.show-settings : VerticalLayout {
                     padding-top: 20px;
                     padding-bottom: 20px;
                     padding-left: 36px;
@@ -1836,6 +1976,11 @@ export component MainWindow inherits Window {
                                     button-height: 30px;
                                     button-min-width: 132px;
                                     clicked => { root.multiple-links-mode = !root.multiple-links-mode; root.selected-format = "Automatic (quality preset)"; }
+                                }
+                                CheckBox {
+                                    text: "High priority";
+                                    checked: root.high-priority;
+                                    toggled => { root.high-priority = self.checked; root.download-priority-default-requested(self.checked); }
                                 }
                             }
                             if root.clipboard-candidate != "" : HorizontalLayout {
@@ -3528,12 +3673,14 @@ export component MainWindow inherits Window {
         close-requested => { root.palette-open = false; }
         command-selected(id) => {
             root.palette-open = false;
+            root.show-settings = id == "settings";
             root.show-library = id == "library";
             root.show-subscriptions = id == "subscriptions";
             root.show-inbox = id == "inbox";
             root.show-sessions = id == "sessions";
             if id == "inbox" { root.inbox-opened(); }
             if id == "sessions" { root.session-select-requested(root.session-selected-id); }
+            if id == "settings" { root.settings-search = ""; settings-search-input.focus(); }
         }
     }
     }

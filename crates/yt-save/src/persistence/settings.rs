@@ -224,6 +224,9 @@ impl Store {
                     video_quality.as_deref(),
                     speed_limit.as_deref(),
                 );
+                presets.priority = i32::from(
+                    setting_value(connection, "new_download_priority")?.as_deref() == Some("1"),
+                );
                 presets.embed_thumbnail =
                     setting_value(connection, "new_download_embed_thumbnail")?.as_deref()
                         == Some("true");
@@ -347,6 +350,8 @@ impl Store {
         group_downloads_by_site: bool,
         updated_at: i64,
     ) -> Result<Vec<NamedDownloadPreset>> {
+        let mut presets = presets;
+        presets.priority = i32::from(presets.priority == 1);
         let name = normalize_saved_download_preset_name(&name)
             .ok_or_else(|| anyhow::anyhow!("Preset names must contain 1–40 visible characters."))?;
         let filename_template = normalize_filename_template(&filename_template)
@@ -890,6 +895,7 @@ impl Store {
                         ('new_download_embed_subtitles', :embed_subtitles, :updated),
                         ('new_download_embed_metadata', :embed_metadata, :updated),
                         ('new_download_embed_thumbnail', :embed_thumbnail, :updated),
+                        ('new_download_priority', :priority, :updated),
                         ('new_download_split_chapters', :split_chapters, :updated)
                      ON CONFLICT(key) DO UPDATE SET
                         value = excluded.value, updated_at = excluded.updated_at
@@ -908,6 +914,7 @@ impl Store {
                         ":range_end": presets.range_end_seconds.map(|value| value.to_string()).unwrap_or_default(),
                         ":embed_metadata": presets.embed_metadata.to_string(),
                         ":embed_thumbnail": presets.embed_thumbnail.to_string(),
+                        ":priority": i32::from(presets.priority == 1).to_string(),
                         ":embed_subtitles": presets.embed_subtitles.to_string(),
                         ":split_chapters": presets.split_chapters.to_string(),
                         ":updated": updated_at,
@@ -974,6 +981,7 @@ fn normalize_saved_presets(saved: Vec<NamedDownloadPreset>) -> Vec<NamedDownload
             continue;
         }
         preset.name = name;
+        preset.presets.priority = i32::from(preset.presets.priority == 1);
         preset.filename_template = normalize_filename_template(&preset.filename_template)
             .unwrap_or_else(|_| DEFAULT_FILENAME_TEMPLATE.to_owned());
         preset.presets.download_speed_limit_bytes_per_second =

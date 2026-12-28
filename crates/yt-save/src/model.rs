@@ -542,6 +542,9 @@ impl FileCollisionPolicy {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DownloadPresets {
+    /// Queue priority for new jobs. Legacy presets use normal priority.
+    #[serde(default)]
+    pub priority: i32,
     #[serde(default)]
     pub split_chapters: bool,
     #[serde(default)]
@@ -802,6 +805,7 @@ impl DownloadPresets {
         download_speed_limit: Option<&str>,
     ) -> Self {
         Self {
+            priority: 0,
             split_chapters: false,
             embed_metadata: false,
             embed_thumbnail: false,
@@ -836,6 +840,7 @@ impl DownloadPresets {
         video_quality: &str,
     ) -> Self {
         Self {
+            priority: 0,
             split_chapters: false,
             embed_metadata: false,
             embed_thumbnail: false,

@@ -90,3 +90,11 @@ Continue against the full master brief. Priorities include local conversion tool
 - Post-processing labels follow recognized yt-dlp progress events. Unknown processors use a generic label.
 - The in-app command palette searches a fixed navigation catalog. Its default Ctrl+K shortcut is configurable in Inbox with validation for reserved shortcuts.
 - Release suite passed with 308 passed and 1 ignored. Formatting and release Clippy passed. The Inbox scrolling change was made during compilation and checked by the subsequent release Clippy run. Windows UI, live download and disconnected-drive acceptance remain open. Record GitHub results when available.
+
+## Next implementation slice
+
+- Named recipes and new downloads now include normal or high queue priority. Existing recipes default to normal.
+- The subscription dashboard shows the last successful title and a destination from queued work when no completed destination exists.
+- Queue estimates can include observed post-processing durations after five successful samples per mode. Unknown sizes, insufficient history and paused or scheduled work suppress the combined estimate. Ranges are approximate and concurrency can change completion time.
+- Searchable Settings groups existing controls and is available from the sidebar and command palette. Search matches contiguous section keywords.
+- Release suite passed with 312 passed and 1 ignored. Release Clippy and formatting passed. GitHub CI and security audit passed for 93bde2e. The latest Settings interaction and live timing estimates still need Windows acceptance.

@@ -481,6 +481,7 @@ fn playlist_subscription_auto_queue_items(
             record.playlist_group_id = Some(group_id.clone());
             record.playlist_group_title = Some(playlist_title.to_owned());
             record.collision_policy = presets.collision_policy;
+            record.priority = presets.priority;
             record.video_codec = presets.video_codec;
             record.video_container = presets.video_container;
             record.split_chapters = presets.split_chapters
@@ -823,8 +824,12 @@ async fn refresh_playlist_subscription_view(
     let dashboard_summary = dashboard.as_ref().map_or_else(String::new, |stats| {
         let last_success =
             stats.last_success_at.map_or_else(|| "None yet".to_owned(), local_timestamp_label);
+        let title = stats
+            .last_success_title
+            .as_deref()
+            .map_or_else(String::new, |title| format!(" · {title}"));
         format!(
-            "Last download: {last_success} · New: {} · Failed: {} · Local media: {}{}",
+            "Last download: {last_success}{title} · New: {} · Failed: {} · Local media: {}{}",
             stats.new_entries,
             stats.failed_entries,
             stats.local_media,
@@ -837,7 +842,7 @@ async fn refresh_playlist_subscription_view(
     });
     let dashboard_destination = dashboard.and_then(|stats| stats.last_destination).map_or_else(
         || "Destination: set when the first download is queued".to_owned(),
-        |path| format!("Last destination: {path}"),
+        |path| format!("Destination: {path}"),
     );
     let snapshot_summary = if selected_id.is_empty() {
         String::new()
@@ -1397,6 +1402,7 @@ pub fn run() -> Result<()> {
     window.set_download_directory(download_directory_text.into());
     window.set_filename_template(filename_template.into());
     window.set_collision_policy(collision_policy_label(download_presets.collision_policy).into());
+    window.set_high_priority(download_presets.priority == 1);
     window.set_video_codec(video_codec_label(download_presets.video_codec).into());
     window.set_video_container(video_container_label(download_presets.video_container).into());
     window.set_range_start(time_range_label(download_presets.range_start_seconds).into());
@@ -1468,7 +1474,10 @@ pub fn run() -> Result<()> {
     window.set_close_to_tray_enabled(tray_preferences.close_to_tray);
     window.set_minimize_to_tray_enabled(tray_preferences.minimize_to_tray);
     let saved_downloads = runtime.block_on(store.list_downloads())?;
-    window.set_queue_summary(queue_summary_text(&saved_downloads).into());
+    let initial_processing_estimates = runtime.block_on(load_processing_estimates(&store));
+    window.set_queue_summary(
+        queue_summary_with_processing(&saved_downloads, &initial_processing_estimates).into(),
+    );
     let saved_active_count =
         saved_downloads.iter().filter(|record| is_active_status(&record.status)).count();
     let saved_paused_count =
@@ -1621,6 +1630,8 @@ pub fn run() -> Result<()> {
         let mut library_cache_signature: LibraryCacheSignature = Vec::new();
         let mut pending_library_signature = None;
         let mut library_scan_generation = 0;
+        let mut processing_estimates = initial_processing_estimates;
+        let mut last_processing_refresh = tokio::time::Instant::now();
         let library_events = event_library_events;
         while let Some(event) = events_rx.recv().await {
             match event {
@@ -1650,7 +1661,11 @@ pub fn run() -> Result<()> {
                                 records_signature,
                             );
                         }
-                        let summary = queue_summary_text(&cached_downloads);
+                        if last_processing_refresh.elapsed() >= Duration::from_secs(60) {
+                            processing_estimates = load_processing_estimates(&event_store).await;
+                            last_processing_refresh = tokio::time::Instant::now();
+                        }
+                        let summary = queue_summary_with_processing(&cached_downloads, &processing_estimates);
                         let weak = weak_window.clone();
                         let weak_tray = weak_tray.clone();
                         let tooltip = tray_tooltip(active_count, paused_count);
@@ -4012,6 +4027,7 @@ pub fn run() -> Result<()> {
         .with_download_speed_limit_label(&speed_limit_label);
         if let Ok(current) = queue_subscription_presets.lock() {
             presets.collision_policy = current.collision_policy;
+            presets.priority = current.priority;
             presets.video_codec = current.video_codec;
             presets.video_container = current.video_container;
             presets.video_fallback_policy = current.video_fallback_policy;
@@ -4128,6 +4144,7 @@ pub fn run() -> Result<()> {
                     record.playlist_group_id = Some(group_id.clone());
                     record.playlist_group_title = Some(subscription.title.clone());
                     record.collision_policy = presets.collision_policy;
+                    record.priority = presets.priority;
                     record.video_codec = presets.video_codec;
                     record.video_container = presets.video_container;
                     record.embed_metadata = presets.embed_metadata;
@@ -4357,6 +4374,7 @@ pub fn run() -> Result<()> {
         .with_download_speed_limit_label(&selected_speed_limit);
         if let Ok(current) = enqueue_presets.lock() {
             download_presets.collision_policy = current.collision_policy;
+            download_presets.priority = current.priority;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.video_fallback_policy = current.video_fallback_policy;
@@ -4390,6 +4408,7 @@ pub fn run() -> Result<()> {
             return;
         }
         record.collision_policy = download_presets.collision_policy;
+        record.priority = download_presets.priority;
         record.video_codec = download_presets.video_codec;
         record.video_container = download_presets.video_container;
         record.embed_metadata = download_presets.embed_metadata;
@@ -4860,6 +4879,7 @@ pub fn run() -> Result<()> {
         .with_download_speed_limit_label(&selected_speed_limit);
         if let Ok(current) = batch_presets.lock() {
             download_presets.collision_policy = current.collision_policy;
+            download_presets.priority = current.priority;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.video_fallback_policy = current.video_fallback_policy;
@@ -5385,6 +5405,7 @@ pub fn run() -> Result<()> {
         .with_download_speed_limit_label(&selected_speed_limit);
         if let Ok(current) = selected_presets.lock() {
             download_presets.collision_policy = current.collision_policy;
+            download_presets.priority = current.priority;
             download_presets.video_codec = current.video_codec;
             download_presets.video_container = current.video_container;
             download_presets.video_fallback_policy = current.video_fallback_policy;
@@ -5491,6 +5512,7 @@ pub fn run() -> Result<()> {
                 record.playlist_group_id = Some(playlist_group_id.clone());
                 record.playlist_group_title = Some(playlist_group_title.clone());
                 record.collision_policy = download_presets.collision_policy;
+                record.priority = download_presets.priority;
                 record.video_codec = download_presets.video_codec;
                 record.video_container = download_presets.video_container;
                 record.subtitle_languages = subtitle_languages.clone();
@@ -6495,6 +6517,41 @@ pub fn run() -> Result<()> {
     let preset_apply_guard = applying_named_download_preset.clone();
     let presets_generation = Arc::new(AtomicU64::new(0));
     let presets_write_lock = Arc::new(AsyncMutex::new(()));
+    let priority_state = presets_state.clone();
+    let priority_generation = presets_generation.clone();
+    let priority_lock = presets_write_lock.clone();
+    let priority_store = presets_store.clone();
+    let priority_events = presets_events.clone();
+    let priority_handle = presets_handle.clone();
+    let priority_apply_guard = preset_apply_guard.clone();
+    window.on_download_priority_default_requested(move |high| {
+        if priority_apply_guard.load(Ordering::Acquire) {
+            return;
+        }
+        let current = match priority_state.lock() {
+            Ok(mut presets) => {
+                presets.priority = i32::from(high);
+                *presets
+            }
+            Err(_) => return,
+        };
+        let generation_state = priority_generation.clone();
+        let generation = generation_state.fetch_add(1, Ordering::AcqRel) + 1;
+        let lock = priority_lock.clone();
+        let store = priority_store.clone();
+        let events = priority_events.clone();
+        priority_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if generation_state.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if let Err(error) = store.set_download_presets(current, now()).await {
+                error!(%error, "save default download priority");
+                let _ = events
+                    .send(UiEvent::Status(format!("Could not save default priority: {error}")));
+            }
+        });
+    });
     let fallback_state = current_download_presets.clone();
     let fallback_generation = presets_generation.clone();
     let fallback_lock = presets_write_lock.clone();
@@ -6842,6 +6899,7 @@ pub fn run() -> Result<()> {
             match presets_state.lock() {
                 Ok(mut current) => {
                     presets.collision_policy = current.collision_policy;
+                    presets.priority = current.priority;
                     presets.video_codec = current.video_codec;
                     presets.video_container = current.video_container;
                     presets.video_fallback_policy = current.video_fallback_policy;
@@ -7140,6 +7198,7 @@ pub fn run() -> Result<()> {
         window.set_metadata_only(preset.presets.mode == DownloadMode::MetadataOnly);
         window.set_thumbnail_only(preset.presets.mode == DownloadMode::ThumbnailOnly);
         window.set_collision_policy(collision_policy_label(preset.presets.collision_policy).into());
+        window.set_high_priority(preset.presets.priority == 1);
         window.set_video_codec(video_codec_label(preset.presets.video_codec).into());
         window.set_video_container(video_container_label(preset.presets.video_container).into());
         window.set_range_start(time_range_label(preset.presets.range_start_seconds).into());
@@ -9772,12 +9831,19 @@ async fn run_download_job(
     let mut progress_record = active.clone();
     let progress_task = tokio::spawn(async move {
         let mut last_persist = tokio::time::Instant::now() - Duration::from_secs(5);
+        let mut processing_started = None;
+        let mut processing_finished = None;
         while let Some(progress) = progress_rx.recv().await {
-            if let Some(stage) =
-                progress.status.as_deref().and_then(|s| s.strip_prefix("postprocess:"))
+            if let Some((phase, stage)) = progress.status.as_deref().and_then(|s| s.split_once(':'))
+                && matches!(phase, "postprocess-start" | "postprocess-finish")
             {
                 progress_record.status = "Post-processing".to_owned();
-                let _ = progress_events.send(UiEvent::Status(stage.to_owned()));
+                if phase == "postprocess-start" {
+                    processing_started.get_or_insert_with(tokio::time::Instant::now);
+                    let _ = progress_events.send(UiEvent::Status(stage.to_owned()));
+                } else if processing_started.is_some() {
+                    processing_finished = Some(tokio::time::Instant::now());
+                }
                 continue;
             }
             if let Some(phase) = progress.status.as_deref() {
@@ -9803,7 +9869,10 @@ async fn run_download_job(
                 let _ = progress_events.send(UiEvent::Refresh);
             }
         }
-        progress_record
+        let processing_seconds = processing_started
+            .zip(processing_finished)
+            .map(|(start, end)| end.saturating_duration_since(start).as_secs());
+        (progress_record, processing_seconds)
     });
 
     let concurrent_fragments = match store.load_concurrent_fragments().await {
@@ -9891,9 +9960,16 @@ async fn run_download_job(
         }
         Err(error) => Err(error),
     };
-    let mut final_record = progress_task.await.unwrap_or_else(|_| active.clone());
+    let (mut final_record, processing_seconds) =
+        progress_task.await.unwrap_or_else(|_| (active.clone(), None));
     let (downloaded_successfully, canceled, paused, mut status_message) = match download_result {
         Ok(EngineOutcome::Completed(result)) => {
+            if let Some(seconds) = processing_seconds.filter(|seconds| *seconds > 0)
+                && let Err(error) =
+                    store.record_processing_duration(active.download_mode, seconds).await
+            {
+                warn!(%error, "record post-processing duration");
+            }
             if let Some(format) = &result.selected_format {
                 info!(job_id = %active.id, format = %format, "download selected format");
                 let _ = events.send(UiEvent::Status(format!("Selected format: {format}")));
@@ -10401,6 +10477,7 @@ fn queued_batch_record(
     record.title = title;
     record.source = source;
     record.collision_policy = settings.presets.collision_policy;
+    record.priority = settings.presets.priority;
     record.video_codec = settings.presets.video_codec;
     record.video_container = settings.presets.video_container;
     record.embed_metadata = settings.presets.embed_metadata;
@@ -10553,6 +10630,91 @@ fn playlist_group_action_label<'a>(
     }
 }
 
+async fn load_processing_estimates(
+    store: &Store,
+) -> HashMap<&'static str, crate::processing_history::ProcessingEstimate> {
+    let mut estimates = HashMap::new();
+    for mode in [
+        DownloadMode::Video,
+        DownloadMode::VideoOnly,
+        DownloadMode::AudioOnly,
+        DownloadMode::SubtitlesOnly,
+        DownloadMode::MetadataOnly,
+        DownloadMode::ThumbnailOnly,
+    ] {
+        match store.load_processing_estimate(mode).await {
+            Ok(Some(estimate)) => {
+                estimates.insert(crate::processing_history::mode_key(mode), estimate);
+            }
+            Ok(None) => {}
+            Err(error) => warn!(%error, "load processing history"),
+        }
+    }
+    estimates
+}
+
+fn queue_summary_with_processing(
+    records: &[DownloadRecord],
+    estimates: &HashMap<&'static str, crate::processing_history::ProcessingEstimate>,
+) -> String {
+    let summary = queue_summary_text(records);
+    if records.iter().any(|r| {
+        matches!(
+            r.status.as_str(),
+            "Paused" | "Waiting for retry" | "Waiting for schedule" | "Analyzing"
+        )
+    }) {
+        return summary;
+    }
+    let work = records
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "Queued" | "Downloading" | "Post-processing"))
+        .collect::<Vec<_>>();
+    if work.is_empty() {
+        return summary;
+    }
+    let mut processing_upper = 0u64;
+    let mut processing_lower = 0u64;
+    let mut minimum_samples = usize::MAX;
+    let mut bytes = 0u64;
+    let mut speed = 0.0f64;
+    for record in work {
+        let Some(estimate) =
+            estimates.get(crate::processing_history::mode_key(record.download_mode))
+        else {
+            return summary;
+        };
+        processing_upper = processing_upper.saturating_add(estimate.upper_seconds);
+        processing_lower = processing_lower.max(estimate.lower_seconds);
+        minimum_samples = minimum_samples.min(estimate.samples);
+        if record.status != "Post-processing" {
+            let Some(total) = record.total_bytes else {
+                return summary;
+            };
+            bytes = bytes
+                .saturating_add(total.saturating_sub(record.downloaded_bytes.unwrap_or_default()));
+            if record.status == "Downloading" {
+                speed += record
+                    .speed_bytes_per_second
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .unwrap_or_default();
+            }
+        }
+    }
+    if bytes > 0 && (!speed.is_finite() || speed <= 0.0) {
+        return summary;
+    }
+    let transfer = if bytes == 0 { 0 } else { (bytes as f64 / speed).ceil() as u64 };
+    let lower = transfer.max(processing_lower).div_ceil(60).max(1);
+    let upper = transfer.saturating_add(processing_upper).div_ceil(60).max(lower);
+    if upper > 10_080 {
+        return summary;
+    }
+    format!(
+        "{summary} · Estimated completion ~{lower}–{upper} min including processing ({minimum_samples}+ samples per mode)"
+    )
+}
+
 /// Estimate transfer time from currently observed aggregate throughput.
 /// Unknown sizes, paused work and processing make a whole-queue estimate unreliable.
 fn queue_transfer_estimate(records: &[DownloadRecord]) -> Option<String> {
@@ -10599,6 +10761,16 @@ fn queue_transfer_estimate(records: &[DownloadRecord]) -> Option<String> {
 }
 
 fn queue_summary_text(records: &[DownloadRecord]) -> String {
+    if records.iter().any(|record| record.status == "Post-processing")
+        && !records.iter().any(|record| {
+            matches!(
+                record.status.as_str(),
+                "Queued" | "Waiting for retry" | "Waiting for schedule" | "Paused"
+            )
+        })
+    {
+        return "Post-processing active".to_owned();
+    }
     let pending = records
         .iter()
         .filter(|record| {

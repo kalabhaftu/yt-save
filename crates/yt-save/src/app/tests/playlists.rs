@@ -39,6 +39,7 @@ fn auto_queue_records_snapshot_current_download_choices_and_folder() {
         },
     ];
     let presets = DownloadPresets {
+        priority: 0,
         split_chapters: false,
         embed_metadata: false,
         embed_thumbnail: false,

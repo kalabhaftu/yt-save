@@ -11,6 +11,12 @@ pub struct Command {
 
 pub const COMMANDS: &[Command] = &[
     Command {
+        id: "settings",
+        title: "Open Settings",
+        description: "Search application preferences",
+        keywords: "configuration options preferences",
+    },
+    Command {
         id: "downloads",
         title: "Open Downloads",
         description: "Add links and manage the queue",

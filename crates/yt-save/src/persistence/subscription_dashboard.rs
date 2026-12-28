@@ -5,6 +5,7 @@ use super::*;
 #[derive(Debug, Default)]
 pub struct SubscriptionDashboard {
     pub last_success_at: Option<i64>,
+    pub last_success_title: Option<String>,
     pub new_entries: usize,
     pub failed_entries: usize,
     pub local_media: usize,
@@ -44,7 +45,7 @@ impl Store {
                     "SELECT e.state, coalesce(e.completed_at, a.completed_at), d.status, d.updated_at,
                             coalesce(d.output_path, a.output_path),
                             coalesce(d.chapter_paths, a.chapter_paths, '[]'),
-                            d.download_directory, d.download_mode
+                            d.download_directory, d.download_mode, e.title
                      FROM playlist_subscription_entries e
                      LEFT JOIN downloads d ON d.id = e.download_id
                      LEFT JOIN media_archive a ON a.rowid = (
@@ -55,6 +56,7 @@ impl Store {
                 )?;
                 let mut dashboard = SubscriptionDashboard::default();
                 let mut outputs = Vec::new();
+                let mut queued_destination = None;
                 let mut rows = statement.query(named_params! { ":id": id })?;
                 while let Some(row) = rows.next()? {
                     let state: String = row.get(0)?;
@@ -65,10 +67,21 @@ impl Store {
                     let chapters: String = row.get(5)?;
                     let directory: Option<String> = row.get(6)?;
                     let mode: Option<String> = row.get(7)?;
+                    let title: String = row.get(8)?;
+                    if queued_destination.is_none() {
+                        queued_destination = directory.as_ref().filter(|value| !value.is_empty()).cloned();
+                    }
                     let completed = completed_at.is_some() || status.as_deref() == Some("Completed");
                     if completed {
                         let timestamp = completed_at.or(updated_at);
-                        dashboard.last_success_at = dashboard.last_success_at.max(timestamp);
+                        if timestamp.is_some() && timestamp > dashboard.last_success_at {
+                            dashboard.last_success_at = timestamp;
+                            if !title.trim().is_empty() {
+                                dashboard.last_success_title = Some(title);
+                            } else {
+                                dashboard.last_success_title = None;
+                            }
+                        }
                         if dashboard.last_destination.is_none() {
                             dashboard.last_destination = directory.filter(|value| !value.is_empty())
                                 .or_else(|| output.as_deref().and_then(|path| std::path::Path::new(path).parent())
@@ -82,6 +95,9 @@ impl Store {
                     } else if state == "new" {
                         dashboard.new_entries += 1;
                     }
+                }
+                if dashboard.last_destination.is_none() {
+                    dashboard.last_destination = queued_destination;
                 }
                 Ok((dashboard, outputs))
             })?;
@@ -156,6 +172,7 @@ mod tests {
         assert_eq!(dashboard.failed_entries, 0);
         assert_eq!(dashboard.local_media, 0);
         assert_eq!(dashboard.last_success_at, None);
+        assert_eq!(dashboard.last_success_title, None);
         let output = directory.join("done.mp4");
         std::fs::write(&output, b"media").unwrap();
         store.with_connection(|connection| {
@@ -177,6 +194,7 @@ mod tests {
         assert_eq!(dashboard.new_entries, 1);
         assert_eq!(dashboard.failed_entries, 1);
         assert_eq!(dashboard.last_success_at, Some(4));
+        assert_eq!(dashboard.last_success_title.as_deref(), Some("done"));
         #[cfg(not(windows))]
         assert_eq!(dashboard.local_media, 1);
         #[cfg(windows)]

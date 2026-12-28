@@ -28,6 +28,7 @@ mod model;
 mod network_policy;
 mod persistence;
 mod postprocess;
+mod processing_history;
 mod queue_rules;
 mod queue_window;
 mod quiet_policy;

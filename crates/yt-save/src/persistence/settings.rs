@@ -1,6 +1,36 @@
 use super::*;
 
 impl Store {
+    /// Separate playlist folders are enabled for legacy settings.
+    pub async fn load_separate_playlist_folder(&self) -> Result<bool> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                Ok(setting_value(connection, "separate_playlist_folder")?.as_deref()
+                    != Some("false"))
+            })
+        })
+        .await
+        .context("join playlist folder preference read")?
+    }
+
+    pub async fn set_separate_playlist_folder(&self, enabled: bool, updated_at: i64) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('separate_playlist_folder', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                     WHERE app_settings.updated_at <= excluded.updated_at",
+                    rusqlite::params![if enabled { "true" } else { "false" }, updated_at],
+                )?;
+                Ok(())
+            })
+        })
+        .await
+        .context("join playlist folder preference write")?
+    }
     pub async fn load_startup_presentation(&self) -> Result<crate::startup::StartupPresentation> {
         let store = self.clone();
         tokio::task::spawn_blocking(move || {

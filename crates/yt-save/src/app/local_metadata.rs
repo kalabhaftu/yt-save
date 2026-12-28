@@ -46,17 +46,28 @@ pub(super) fn register(
     dependencies: DependencyPaths,
     handle: Handle,
     events: mpsc::UnboundedSender<UiEvent>,
+    gate: super::operation_gate::OperationGate,
 ) {
     let open_store = store.clone();
     let open_dependencies = dependencies.clone();
     let open_handle = handle.clone();
     let open_window = window.as_weak();
+    let open_gate = gate.clone();
+    let open_events = events.clone();
     window.on_library_media_tags_open_requested(move |id| {
+        let Some(operation) = super::admit_operation(&open_gate, &open_events) else {
+            if let Some(window) = open_window.upgrade() {
+                window.set_media_tags_busy(false);
+                window.set_media_tags_id("".into());
+            }
+            return;
+        };
         let id = id.to_string();
         let store = open_store.clone();
         let dependencies = open_dependencies.clone();
         let weak = open_window.clone();
         open_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let path = local_path(&store, &id).await?;
                 local_metadata::inspect_local_media(&dependencies, Path::new(&path)).await
@@ -109,6 +120,10 @@ pub(super) fn register(
     });
     let save_window = window.as_weak();
     window.on_library_media_tags_save_requested(move |id, title, artist, album, track, date, description, comment| {
+        let Some(operation) = super::admit_operation(&gate, &events) else {
+            if let Some(window) = save_window.upgrade() { window.set_media_tags_busy(false); }
+            return;
+        };
         let id = id.to_string();
         let values = [title, artist, album, track, date, description, comment].map(|value| value.to_string());
         let store = store.clone();
@@ -116,6 +131,7 @@ pub(super) fn register(
         let weak = save_window.clone();
         let events = events.clone();
         handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let path = local_path(&store, &id).await?;
                 let info = local_metadata::inspect_local_media(&dependencies, &path).await?;

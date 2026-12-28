@@ -2,6 +2,7 @@ use super::*;
 use slint::CloseRequestResponse;
 
 pub(super) struct TrayContext {
+    pub(super) operation_gate: operation_gate::OperationGate,
     pub(super) store: Store,
     pub(super) handle: tokio::runtime::Handle,
     pub(super) events: mpsc::UnboundedSender<UiEvent>,
@@ -20,6 +21,7 @@ pub(super) struct ShutdownState {
 }
 pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayContext) {
     let TrayContext {
+        operation_gate,
         store,
         handle,
         events,
@@ -62,7 +64,9 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
     let pause_events = events.clone();
     let pause_handle = handle.clone();
     let pause_shutdown_guard = shutdown_started.clone();
+    let pause_operation_gate = operation_gate.clone();
     tray.on_pause_all_requested(move || {
+        let Some(operation) = admit_operation(&pause_operation_gate, &pause_events) else { return; };
         if pause_shutdown_guard.load(Ordering::Acquire) {
             return;
         }
@@ -70,6 +74,7 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
         let active_jobs = pause_active_jobs.clone();
         let events = pause_events.clone();
         pause_handle.spawn(async move {
+            let _operation = operation;
             match pause_all_downloads(&store, &active_jobs, true).await {
                 Ok((pending_count, active_count)) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -90,7 +95,11 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
     let resume_wake = queue_wake.clone();
     let resume_handle = handle.clone();
     let resume_shutdown_guard = shutdown_started.clone();
+    let resume_operation_gate = operation_gate.clone();
     tray.on_resume_all_requested(move || {
+        let Some(operation) = admit_operation(&resume_operation_gate, &resume_events) else {
+            return;
+        };
         if resume_shutdown_guard.load(Ordering::Acquire) {
             return;
         }
@@ -98,6 +107,7 @@ pub(super) fn configure_tray(window: &MainWindow, tray: &AppTray, context: TrayC
         let events = resume_events.clone();
         let queue_wake = resume_wake.clone();
         resume_handle.spawn(async move {
+            let _operation = operation;
             match resume_all_downloads(store).await {
                 Ok(count) => {
                     let _ = events.send(UiEvent::Refresh);

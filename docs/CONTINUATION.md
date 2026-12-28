@@ -128,3 +128,26 @@ Continue against the full master brief. Priorities include local conversion tool
 - After-queue sleep and shutdown remain unintegrated. An experimental helper exists in app/power_action.rs and must not be enabled until all active operations are tracked and the final idle check is protected against new work.
 - Formatting, release tests (333 passed, 1 ignored) and release Clippy passed for the integrated changes. The unregistered power_action and operation_gate helpers are preparatory work and were not compiled or exercised.
 - Operation gate integration must cover background work before any power action is exposed. See the helper APIs and the lifecycle notes above.
+
+## After-queue power actions and operation tracking
+
+- Opt-in Sleep and Shutdown require confirmation for each completed queue and a cancellable 30-second countdown. New tracked work invalidates the countdown. The controller rechecks persisted queue state and settings before requesting a non-forced Windows action.
+- Windows may accept shutdown asynchronously. If it is canceled in Windows, the user must acknowledge cancellation in Yt Save before work resumes. The app cannot cancel an already submitted Windows shutdown. Power actions take precedence over Exit app.
+- Operation guards cover queue workers and mutations, subscription checks, media inspection and tools, updates, backups, configuration, and sign-in. Power actions have not been executed in acceptance testing.
+
+## Channel subscriptions
+
+- Subscribe to a supported creator URL by selecting Channel after analysis. Channels use the same scheduling, per-subscription download presets, pending-review retention and archive as playlists. Existing subscriptions default to Playlist.
+- Source type is stored atomically with new channel subscriptions. Extractor compatibility and interactive Windows behavior remain unverified.
+- Subscription auto-queue now applies the same enabled playlist queue rules as manually selected entries, including schedule and per-host limits. Named preset destinations retain precedence.
+
+## Playlist organization preference
+
+- Separate playlist folders can be disabled in Settings or New Download. Queue records preserve the choice across retries and restarts. Subscription jobs use their resolved folder without adding a second playlist prefix.
+- Release verification for this slice is in progress.
+
+## Playlist numbering and concurrency
+
+- Selected playlist entries support a per-group concurrency cap of 1–8 or the global limit. SQLite checks group, host and global eligibility when claiming work. A stopped process may still be finishing bookkeeping when a resumed job starts.
+- Preserve source numbering or choose a custom output starting index. Source indexes used for yt-dlp selection remain unchanged. Custom numbering prefixes filenames when the template has no playlist-index token.
+- Release tests passed with 346 passed and 1 ignored. The final default-template adjustment was included in the build; release Clippy passed.

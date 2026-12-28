@@ -216,6 +216,8 @@ export component MainWindow inherits Window {
     in-out property <string> storage-profiles-json: "[]";
     in-out property <bool> organize-media-folders: true;
     in-out property <bool> group-downloads-by-site: false;
+    in-out property <bool> separate-playlist-folder: true;
+    in-out property <string> playlist-concurrency-limit: "0";
     in-out property <string> audio-format: "original";
     in-out property <string> audio-quality: "best";
     in-out property <string> video-quality: "Best";
@@ -308,7 +310,9 @@ export component MainWindow inherits Window {
     callback inbox-review-requested(string);
     in-out property <string> selected-subscription-id: "";
     in-out property <string> selected-subscription-title: "";
-    in-out property <string> selected-subscription-details: "Choose a saved playlist to review its archive.";
+    in-out property <string> selected-subscription-details: "Choose a saved playlist or channel to review its archive.";
+    in-out property <string> subscription-kind: "Playlist";
+    in property <string> selected-subscription-kind: "Playlist";
     in-out property <string> subscription-dashboard-summary: "";
     in-out property <string> subscription-snapshot-summary: "";
     in-out property <string> subscription-dashboard-destination: "";
@@ -375,6 +379,11 @@ export component MainWindow inherits Window {
     in-out property <bool> after-queue-open-destination: false;
     in-out property <bool> after-queue-exit: false;
     in-out property <string> after-queue-sound: "Off";
+    in-out property <string> after-queue-power: "Off";
+    in property <string> power-countdown-message: "";
+    in property <bool> power-countdown-visible: false;
+    in property <bool> power-confirmation-required: false;
+    in property <bool> power-shutdown-requested: false;
     in-out property <string> clipboard-quiet-start: "22:00";
     in-out property <string> clipboard-quiet-end: "07:00";
     in-out property <string> clipboard-candidate: "";
@@ -416,6 +425,8 @@ export component MainWindow inherits Window {
     in-out property <bool> playlist-has-more-entries: false;
     in-out property <string> playlist-range-start: "1";
     in-out property <string> playlist-range-end: "50";
+    in-out property <string> playlist-starting-index: "1";
+    in-out property <bool> preserve-playlist-numbering: true;
     in property <[DownloadRowData]> downloads: [];
     in property <[LibraryRowData]> library-entries: [];
     in property <[PlaylistSubscriptionRowData]> playlist-subscriptions: [];
@@ -441,7 +452,7 @@ export component MainWindow inherits Window {
     callback playlist-range-selection-requested(string, string);
     callback playlist-load-more-requested();
     callback enqueue-selected-playlist-entries-requested();
-    callback subscribe-playlist-requested();
+    callback subscribe-playlist-requested(string);
     callback subscriptions-view-requested(bool);
     callback playlist-subscription-selected-requested(string);
     callback playlist-subscription-check-requested(string);
@@ -455,7 +466,9 @@ export component MainWindow inherits Window {
     callback playlist-subscription-dismiss-selected-requested();
     callback clipboard-monitoring-requested(bool);
     callback clipboard-quiet-hours-requested(bool, string, string);
-    callback after-queue-save-requested(bool, bool, bool, string);
+    callback after-queue-save-requested(bool, bool, bool, string, string);
+    callback power-countdown-cancel-requested();
+    callback power-countdown-confirm-requested();
     callback yt-dlp-update-requested();
     callback deno-update-requested();
     callback app-update-channel-requested(string);
@@ -474,6 +487,7 @@ export component MainWindow inherits Window {
     callback diagnostics-export-requested(string);
     callback media-organization-changed(bool);
     callback group-downloads-by-site-changed(bool);
+    callback separate-playlist-folder-changed(bool);
     callback filename-template-save-requested(string);
     callback collision-policy-changed(string);
     callback skip-duplicate-media-changed(bool);
@@ -1596,9 +1610,9 @@ export component MainWindow inherits Window {
                             horizontal-stretch: 1;
                             min-width: 0px;
                             spacing: 4px;
-                            Text { text: "Playlist subscriptions"; color: AccessibilityTheme.foreground(#f2f3f8); font-size: 27px; font-weight: 700; }
+                            Text { text: "Subscriptions"; color: AccessibilityTheme.foreground(#f2f3f8); font-size: 27px; font-weight: 700; }
                             Text {
-                                text: "Check saved playlists while Yt Save is running. Review new entries or opt in to auto-queue; local files are never removed.";
+                                text: "Check saved playlists and channels while Yt Save is running. Local files are never removed.";
                                 color: AccessibilityTheme.foreground(#8c94aa);
                                 font-size: 12px;
                                 overflow: elide;
@@ -1774,7 +1788,7 @@ export component MainWindow inherits Window {
                                         horizontal-stretch: 1;
                                         min-width: 0px;
                                         spacing: 3px;
-                                        Text { text: root.selected-subscription-title == "" ? "Review new entries" : root.selected-subscription-title; color: AccessibilityTheme.foreground(#e4e6ef); font-size: 15px; font-weight: 600; overflow: elide; }
+                                        Text { text: root.selected-subscription-title == "" ? "Review new entries" : root.selected-subscription-kind + " · " + root.selected-subscription-title; color: AccessibilityTheme.foreground(#e4e6ef); font-size: 15px; font-weight: 600; overflow: elide; }
                                         Text { text: root.selected-subscription-details + " · " + root.subscription-selection-summary; color: AccessibilityTheme.foreground(#8c95ad); font-size: 10px; overflow: elide; }
                                     }
                                     ActionButton {
@@ -1805,7 +1819,7 @@ export component MainWindow inherits Window {
                                         height: parent.height - 16px;
                                         alignment: center;
                                         spacing: 7px;
-                                        Text { text: root.selected-subscription-id == "" ? "Select a playlist" : "No archived entries yet"; color: AccessibilityTheme.foreground(#d9dce7); font-size: 14px; font-weight: 600; horizontal-alignment: center; }
+                                        Text { text: root.selected-subscription-id == "" ? "Select a subscription" : "No archived entries yet"; color: AccessibilityTheme.foreground(#d9dce7); font-size: 14px; font-weight: 600; horizontal-alignment: center; }
                                         Text { text: "Choose Check now to look for playlist entries."; color: AccessibilityTheme.foreground(#778099); font-size: 11px; horizontal-alignment: center; }
                                     }
                                     if root.playlist-subscription-entries.length > 0 : ListView {
@@ -1883,6 +1897,7 @@ export component MainWindow inherits Window {
                             ActionButton { label: "Choose download folder"; clicked => { root.choose-download-directory-requested(); } }
                             CheckBox { text: "Separate Music and Videos folders"; checked: root.organize-media-folders; toggled => { root.organize-media-folders = self.checked; root.media-organization-changed(self.checked); } }
                             CheckBox { text: "Group downloads by site"; checked: root.group-downloads-by-site; toggled => { root.group-downloads-by-site = self.checked; root.group-downloads-by-site-changed(self.checked); } }
+                            CheckBox { text: "Separate playlist folders"; checked: root.separate-playlist-folder; toggled => { root.separate-playlist-folder = self.checked; root.separate-playlist-folder-changed(self.checked); } }
                             HorizontalLayout {
                                 LineEdit { text <=> root.filename-template; horizontal-stretch: 1; }
                                 ActionButton { label: "Save pattern"; clicked => { root.filename-template-save-requested(root.filename-template); } }
@@ -3146,7 +3161,7 @@ export component MainWindow inherits Window {
 
                     if root.analyzed-title != "" : Rectangle {
                         height: root.analyzed-is-playlist
-                            ? (root.show-playlist-range-controls ? 284px : 250px) + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + 34px + (root.preflight-summary != "" ? 108px : 0px)
+                            ? (root.show-playlist-range-controls ? 284px : 250px) + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + 70px + (root.preflight-summary != "" ? 108px : 0px)
                             : 92px + (root.analyzed-description != "" ? 48px : 0px) + (root.analyzed-chapters != "" ? 60px : 0px) + (!root.multiple-links-mode && (root.format-choices.length > 1 || root.format-choice-list-truncated) ? 40px : 0px) + 34px + (root.preflight-summary != "" ? 108px : 0px);
                         background: AccessibilityTheme.surface(#121722);
                         border-width: 1px;
@@ -3285,7 +3300,60 @@ export component MainWindow inherits Window {
                                     button-height: 30px;
                                     button-min-width: 126px;
                                     is-enabled: !root.subscription-checking;
-                                    clicked => { root.subscribe-playlist-requested(); }
+                                    clicked => { root.subscribe-playlist-requested(root.subscription-kind); }
+                                }
+                            }
+                            if root.analyzed-is-playlist : HorizontalLayout {
+                                height: 32px;
+                                spacing: 8px;
+                                CheckBox {
+                                    text: "Separate playlist folder";
+                                    checked: root.separate-playlist-folder;
+                                    toggled => {
+                                        root.separate-playlist-folder = self.checked;
+                                        root.separate-playlist-folder-changed(self.checked);
+                                    }
+                                }
+                                CheckBox {
+                                    text: "Preserve playlist numbering";
+                                    checked: root.preserve-playlist-numbering;
+                                    toggled => {
+                                        root.preserve-playlist-numbering = self.checked;
+                                        if (!self.checked) { root.playlist-starting-index = "1"; }
+                                    }
+                                }
+                            }
+                            if root.analyzed-is-playlist : HorizontalLayout {
+                                height: 30px;
+                                spacing: 8px;
+                                Text { text: "Start numbering at"; color: AccessibilityTheme.foreground(#aab2c8); font-size: 11px; vertical-alignment: center; }
+                                LineEdit {
+                                    text <=> root.playlist-starting-index;
+                                    placeholder-text: "1";
+                                    accessible-label: "Playlist starting number";
+                                    enabled: !root.preserve-playlist-numbering;
+                                    width: 72px;
+                                    height: 30px;
+                                }
+                                Text {
+                                    text: root.preserve-playlist-numbering ? "Uses original positions" : "Custom sequence starts at 1";
+                                    color: AccessibilityTheme.foreground(#727b92);
+                                    font-size: 10px;
+                                    vertical-alignment: center;
+                                }
+                                Text { text: "Parallel items"; color: AccessibilityTheme.foreground(#aab2c8); font-size: 11px; vertical-alignment: center; }
+                                LineEdit {
+                                    text <=> root.playlist-concurrency-limit;
+                                    width: 52px;
+                                    height: 30px;
+                                }
+                                Text { text: "0 = global limit"; color: AccessibilityTheme.foreground(#727b92); font-size: 10px; vertical-alignment: center; }
+                                Text { text: "Subscription type"; color: AccessibilityTheme.foreground(#aab2c8); font-size: 11px; vertical-alignment: center; }
+                                ComboBox {
+                                    model: ["Playlist", "Channel"];
+                                    current-value <=> root.subscription-kind;
+                                    width: 120px;
+                                    height: 30px;
                                 }
                             }
                             if root.analyzed-is-playlist && root.show-playlist-range-controls : HorizontalLayout {
@@ -3594,7 +3662,7 @@ export component MainWindow inherits Window {
                             Text { text: "After queue"; color: AccessibilityTheme.foreground(#a1a8bb); font-size: 11px; vertical-alignment: center; }
                             CheckBox { text: "Notify in app"; checked <=> root.after-queue-notification; }
                             CheckBox { text: "Open destination"; checked <=> root.after-queue-open-destination; }
-                            CheckBox { text: "Exit app"; checked <=> root.after-queue-exit; }
+                            CheckBox { text: "Exit app"; checked <=> root.after-queue-exit; enabled: root.after-queue-power == "Off"; }
                             ComboBox {
                                 model: ["Off", "Windows default", "Windows information", "Windows warning"];
                                 current-value <=> root.after-queue-sound;
@@ -3605,7 +3673,25 @@ export component MainWindow inherits Window {
                                 label: "Save actions";
                                 button-height: 28px;
                                 button-min-width: 90px;
-                                clicked => { root.after-queue-save-requested(root.after-queue-notification, root.after-queue-open-destination, root.after-queue-exit, root.after-queue-sound); }
+                                clicked => { root.after-queue-save-requested(root.after-queue-notification, root.after-queue-open-destination, root.after-queue-exit, root.after-queue-sound, root.after-queue-power); }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                        }
+                        HorizontalLayout {
+                            height: 34px;
+                            spacing: 8px;
+                            Text { text: "System power"; color: AccessibilityTheme.foreground(#a1a8bb); font-size: 11px; vertical-alignment: center; }
+                            ComboBox {
+                                model: ["Off", "Sleep", "Shutdown"];
+                                current-value <=> root.after-queue-power;
+                                width: 125px;
+                                height: 30px;
+                            }
+                            Text {
+                                text: "Save to enable · confirmation and cancellable countdown required";
+                                color: AccessibilityTheme.foreground(#a1a8bb);
+                                font-size: 10px;
+                                vertical-alignment: center;
                             }
                             Rectangle { horizontal-stretch: 1; }
                         }
@@ -3879,6 +3965,53 @@ export component MainWindow inherits Window {
             if id == "inbox" { root.inbox-opened(); }
             if id == "sessions" { root.session-select-requested(root.session-selected-id); }
             if id == "settings" { root.settings-search = ""; settings-search-input.focus(); }
+        }
+    }
+    if root.power-countdown-visible : Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #10131d;
+        TouchArea { }
+        Rectangle {
+            width: 420px;
+            height: 190px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: AccessibilityTheme.surface(#1c2231);
+            border-color: AccessibilityTheme.outline(#46516b);
+            border-width: 1px;
+            border-radius: 12px;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 10px;
+                Text {
+                    text: root.power-confirmation-required ? "Confirm system power action" : "System power countdown";
+                    color: AccessibilityTheme.foreground(#edf0f8);
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Text {
+                    text: root.power-countdown-message;
+                    color: AccessibilityTheme.foreground(#a1a8bb);
+                    wrap: word-wrap;
+                    vertical-stretch: 1;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Rectangle { horizontal-stretch: 1; }
+                    ActionButton {
+                        label: root.power-shutdown-requested ? "Windows shutdown canceled" : "Cancel";
+                        button-height: 30px;
+                        clicked => { root.power-countdown-cancel-requested(); }
+                    }
+                    if root.power-confirmation-required : ActionButton {
+                        label: "Confirm";
+                        button-height: 30px;
+                        primary: true;
+                        clicked => { root.power-countdown-confirm-requested(); }
+                    }
+                }
+            }
         }
     }
     }

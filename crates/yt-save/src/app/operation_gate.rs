@@ -33,8 +33,6 @@ pub struct IdleGeneration {
 }
 
 pub struct Snapshot {
-    pub active: usize,
-    pub power_committed: bool,
     pub idle_generation: Option<IdleGeneration>,
 }
 
@@ -67,13 +65,9 @@ impl OperationGate {
     pub fn snapshot(&self) -> Option<Snapshot> {
         let state = self.state.try_lock().ok()?;
         Some(Snapshot {
-            active: state.active,
-            power_committed: state.power_committed,
-            idle_generation: (state.active == 0 && !state.power_committed)
-                .then(|| IdleGeneration {
-                    state: Arc::downgrade(&self.state),
-                    generation: state.generation,
-                }),
+            idle_generation: (state.active == 0 && !state.power_committed).then(|| {
+                IdleGeneration { state: Arc::downgrade(&self.state), generation: state.generation }
+            }),
         })
     }
 
@@ -86,7 +80,9 @@ impl OperationGate {
             return Err(AdmissionError::PowerCommitted);
         }
         if !Weak::ptr_eq(&idle.state, &Arc::downgrade(&self.state))
-            || state.active != 0 || state.generation != idle.generation {
+            || state.active != 0
+            || state.generation != idle.generation
+        {
             return Err(AdmissionError::Busy);
         }
         state.generation = state.generation.checked_add(1).ok_or(AdmissionError::Unavailable)?;

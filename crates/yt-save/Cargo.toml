@@ -37,6 +37,7 @@ windows-sys = {
         "Win32_System_LibraryLoader",
         "Win32_System_Memory",
         "Win32_System_Power",
+        "Win32_System_Shutdown",
         "Win32_System_Registry",
         "Win32_Security",
         "Win32_Security_Cryptography",

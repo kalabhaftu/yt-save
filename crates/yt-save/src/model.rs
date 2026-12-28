@@ -742,6 +742,28 @@ pub fn normalize_filename_template(value: &str) -> Result<String, String> {
 
 /// Convert validated user placeholders to documented yt-dlp output-template fields.
 pub fn yt_dlp_output_template(value: &str) -> Result<String, String> {
+    yt_dlp_output_template_with_playlist_folder(value, true)
+}
+
+/// Subscription jobs can already have a resolved source folder. In that case
+/// disable this prefix to avoid nesting the playlist name twice.
+pub fn yt_dlp_output_template_with_playlist_folder(
+    value: &str,
+    separate_playlist_folder: bool,
+) -> Result<String, String> {
+    yt_dlp_output_template_with_number(value, separate_playlist_folder, None)
+}
+
+/// Override only the output filename's playlist index. The source index used
+/// by yt-dlp for selecting the actual entry remains unchanged.
+pub fn yt_dlp_output_template_with_number(
+    value: &str,
+    separate_playlist_folder: bool,
+    output_playlist_index: Option<u32>,
+) -> Result<String, String> {
+    if output_playlist_index.is_some_and(|index| !(1..=999_999).contains(&index)) {
+        return Err("Output playlist index must be between 1 and 999999.".into());
+    }
     let template = normalize_filename_template(value)?;
     let mut output = String::with_capacity(template.len() + 40);
     let mut remaining = template.as_str();
@@ -753,6 +775,13 @@ pub fn yt_dlp_output_template(value: &str) -> Result<String, String> {
             remaining[token_start..].find('}').expect("normalization checks closing braces")
                 + token_start;
         let variable = &remaining[token_start..close];
+        if variable == "playlist_index"
+            && let Some(index) = output_playlist_index
+        {
+            output.push_str(&index.to_string());
+            remaining = &remaining[close + 1..];
+            continue;
+        }
         let field = match variable {
             "title" => "title",
             "creator" => "uploader",
@@ -782,8 +811,12 @@ pub fn yt_dlp_output_template(value: &str) -> Result<String, String> {
     if !has_extension {
         output.push_str(".%(ext)s");
     }
-    // Keep the existing per-playlist folder behavior for every filename template.
-    Ok(format!("%(playlist_title|.)s/{output}"))
+    // Insert custom numbering in the filename, even with the default template.
+    if let Some(index) = output_playlist_index && !template.contains("{playlist_index}") {
+        let filename_start = output.rfind('/').map_or(0, |position| position + 1);
+        output.insert_str(filename_start, &format!("{index} - "));
+    }
+    Ok(if separate_playlist_folder { format!("%(playlist_title|.)s/{output}") } else { output })
 }
 
 /// Keeps preset labels compact and safe to show in the native UI.
@@ -1399,6 +1432,8 @@ fn playlist_index(value: &serde_json::Value) -> Option<i64> {
 
 #[derive(Clone, Debug)]
 pub struct DownloadRecord {
+    /// Maximum concurrent jobs in this playlist batch. None uses global limits only.
+    pub playlist_concurrency_limit: Option<usize>,
     /// Optional per-host concurrency cap captured by a queue rule.
     pub queue_rule_host_limit: Option<usize>,
     pub split_chapters: bool,
@@ -1425,6 +1460,8 @@ pub struct DownloadRecord {
     /// A value of 1 runs ahead of normal priority (0) items.
     pub priority: i32,
     pub playlist_index: Option<i64>,
+    /// Optional filename number, independent of the source playlist index.
+    pub output_playlist_index: Option<u32>,
     /// Shared durable identifier for entries queued from the same playlist selection.
     pub playlist_group_id: Option<String>,
     /// Playlist title shown in queue controls for this selection group.
@@ -1445,6 +1482,8 @@ pub struct DownloadRecord {
     pub download_directory: String,
     /// Validated filename pattern captured when this queue item was added.
     pub filename_template: String,
+    /// Captured when queued so retries use the same folder layout.
+    pub separate_playlist_folder: bool,
     pub title: String,
     pub source: String,
     pub status: String,
@@ -1494,6 +1533,7 @@ pub fn normalize_download_annotations(notes: &str, tags: &str) -> Result<(String
 impl DownloadRecord {
     pub fn queued(id: String, url: String, created_at: i64) -> Self {
         Self {
+            playlist_concurrency_limit: None,
             queue_rule_host_limit: None,
             split_chapters: false,
             chapter_paths: Vec::new(),
@@ -1514,6 +1554,7 @@ impl DownloadRecord {
             queue_order: 0,
             priority: 0,
             playlist_index: None,
+            output_playlist_index: None,
             playlist_group_id: None,
             playlist_group_title: None,
             download_mode: DownloadMode::Video,
@@ -1528,6 +1569,7 @@ impl DownloadRecord {
             download_speed_limit_bytes_per_second: 0,
             download_directory: String::new(),
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            separate_playlist_folder: true,
             title: "Waiting for media details".to_owned(),
             source: String::new(),
             status: "Queued".to_owned(),
@@ -2120,6 +2162,38 @@ mod tests {
             yt_dlp_output_template("{creator}\\{year}\\{title} [{id}]"),
             Ok("%(playlist_title|.)s/%(uploader)s/%(upload_date>%Y)s/%(title)s [%(id)s].%(ext)s"
                 .to_owned())
+        );
+    }
+
+    #[test]
+    fn playlist_folder_can_be_flattened_without_changing_filename_validation() {
+        let flat = yt_dlp_output_template_with_playlist_folder("{title} [{id}]", false).unwrap();
+        assert_eq!(flat, "%(title)s [%(id)s].%(ext)s");
+        assert_eq!(
+            yt_dlp_output_template_with_playlist_folder("{title} [{id}]", true).unwrap(),
+            format!("%(playlist_title|.)s/{flat}")
+        );
+        assert!(yt_dlp_output_template_with_playlist_folder("../{title}", false).is_err());
+    }
+
+    #[test]
+    fn output_playlist_number_changes_only_the_validated_filename_token() {
+        assert_eq!(
+            yt_dlp_output_template_with_number(
+                "{playlist_index} - {title} [{id}]",
+                false,
+                Some(42)
+            )
+            .unwrap(),
+            "42 - %(title)s [%(id)s].%(ext)s"
+        );
+        assert_eq!(
+            yt_dlp_output_template_with_number("{title}", false, Some(42)).unwrap(),
+            "42 - %(title)s.%(ext)s"
+        );
+        assert!(yt_dlp_output_template_with_number("{playlist_index}", false, Some(0)).is_err());
+        assert!(
+            yt_dlp_output_template_with_number("{playlist_index}", false, Some(1_000_000)).is_err()
         );
     }
 

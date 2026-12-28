@@ -1,6 +1,91 @@
 use super::super::*;
 
 #[tokio::test]
+async fn playlist_concurrency_is_durable_and_enforced_at_claim() {
+    let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
+    let path = directory.join("state.sqlite3");
+    let store = Store::open(path.clone()).unwrap();
+    let mut records = Vec::new();
+    for (id, group) in [("a", "first"), ("b", "first"), ("c", "second")] {
+        let mut record = DownloadRecord::queued(id.into(), "https://example.test/media".into(), 1);
+        record.playlist_group_id = Some(group.into());
+        record.playlist_concurrency_limit = Some(1);
+        records.push(record);
+    }
+    store.save_downloads(records).await.unwrap();
+    drop(store);
+    let store = Store::open(path).unwrap();
+    assert_eq!(store.list_downloads().await.unwrap()[0].playlist_concurrency_limit, Some(1));
+    assert!(
+        store
+            .claim_queued_download_excluding("a", HashMap::new(), 8, HashSet::new(), 2)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .claim_queued_download_excluding("b", HashMap::new(), 8, HashSet::new(), 3)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .claim_queued_download_excluding("c", HashMap::new(), 8, HashSet::new(), 4)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let active =
+        store.list_downloads().await.unwrap().into_iter().find(|row| row.id == "a").unwrap();
+    assert!(store.request_active_pause("a", 5).await.unwrap());
+    assert!(store.finish_paused_download(active).await.unwrap());
+    assert!(
+        store
+            .claim_queued_download_excluding("b", HashMap::new(), 8, HashSet::new(), 6)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let mut invalid =
+        DownloadRecord::queued("invalid".into(), "https://example.test/media".into(), 1);
+    invalid.playlist_concurrency_limit = Some(1);
+    assert!(store.save_download(invalid.clone()).await.is_err());
+    invalid.playlist_group_id = Some("third".into());
+    invalid.playlist_concurrency_limit = Some(9);
+    assert!(store.save_download(invalid).await.is_err());
+    drop(store);
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[tokio::test]
+async fn playlist_folder_choice_survives_queue_reload() {
+    let dir =
+        std::env::temp_dir().join(format!("yt-save-playlist-folder-{}", uuid::Uuid::new_v4()));
+    let store = Store::open(dir.join("state.sqlite")).unwrap();
+    let mut record = DownloadRecord::queued("flat".into(), "https://example.test/item".into(), 1);
+    assert!(record.separate_playlist_folder);
+    record.separate_playlist_folder = false;
+    record.playlist_index = Some(7);
+    record.output_playlist_index = Some(42);
+    store.save_download(record).await.unwrap();
+    let rows = store.list_downloads().await.unwrap();
+    assert!(!rows[0].separate_playlist_folder);
+    assert_eq!(rows[0].playlist_index, Some(7));
+    assert_eq!(rows[0].output_playlist_index, Some(42));
+    store
+        .with_connection(|connection| {
+            let record = load_download_by_id(connection, "flat")?.unwrap();
+            assert_eq!(record.output_playlist_index, Some(42));
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn storage_pause_ownership_survives_reopen_and_cannot_resume_manual_pauses() {
     let directory = std::env::temp_dir().join(format!("yt-save-test-{}", uuid::Uuid::new_v4()));
     let path = directory.join("state.sqlite3");

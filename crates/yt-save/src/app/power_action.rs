@@ -6,12 +6,26 @@ use anyhow::Result;
 
 const COUNTDOWN: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PowerAction {
     #[default]
     None,
     Sleep,
     Shutdown,
+}
+
+impl PowerAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "Off",
+            Self::Sleep => "Sleep",
+            Self::Shutdown => "Shutdown",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Option<Self> {
+        [Self::None, Self::Sleep, Self::Shutdown].into_iter().find(|action| action.label() == label)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -25,8 +39,11 @@ pub struct WorkState {
 
 impl WorkState {
     fn idle(self) -> bool {
-        self.state_verified && self.outstanding_jobs == 0 && self.active_workers == 0
-            && self.active_tasks == 0 && !self.shutdown_or_update_started
+        self.state_verified
+            && self.outstanding_jobs == 0
+            && self.active_workers == 0
+            && self.active_tasks == 0
+            && !self.shutdown_or_update_started
     }
 }
 
@@ -40,7 +57,12 @@ pub struct Countdown {
 pub struct Permit(PowerAction);
 
 impl Countdown {
-    pub fn start(action: PowerAction, confirmed: bool, work: WorkState, now: Instant) -> Option<Self> {
+    pub fn start(
+        action: PowerAction,
+        confirmed: bool,
+        work: WorkState,
+        now: Instant,
+    ) -> Option<Self> {
         if action == PowerAction::None || !confirmed || !work.idle() {
             return None;
         }
@@ -72,25 +94,25 @@ pub fn execute(permit: Permit) -> Result<()> {
 
 #[cfg(windows)]
 mod windows {
-    use std::{io, mem::size_of, ptr};
+    use super::PowerAction;
     use anyhow::{Context, Result};
+    use std::{io, mem::size_of, ptr};
     use windows_sys::Win32::{
         Foundation::{CloseHandle, GetLastError, HANDLE, LUID, SetLastError},
         Security::{
-            AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES,
-            SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES,
-            TOKEN_PRIVILEGES, TOKEN_QUERY,
+            AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+            SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+            TOKEN_QUERY,
         },
         System::{
             Power::SetSuspendState,
             Shutdown::{
-                ExitWindowsEx, EWX_POWEROFF, SHTDN_REASON_FLAG_PLANNED,
+                EWX_POWEROFF, ExitWindowsEx, SHTDN_REASON_FLAG_PLANNED,
                 SHTDN_REASON_MAJOR_APPLICATION, SHTDN_REASON_MINOR_OTHER,
             },
             Threading::{GetCurrentProcess, OpenProcessToken},
         },
     };
-    use super::PowerAction;
 
     struct Privilege {
         token: HANDLE,
@@ -100,13 +122,22 @@ mod windows {
     impl Privilege {
         fn enable() -> Result<Self> {
             let mut token = ptr::null_mut();
-            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) } == 0 {
+            if unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                    &mut token,
+                )
+            } == 0
+            {
                 return Err(io::Error::last_os_error()).context("Open process token");
             }
             let mut luid = LUID::default();
             if unsafe { LookupPrivilegeValueW(ptr::null(), SE_SHUTDOWN_NAME, &mut luid) } == 0 {
                 let error = io::Error::last_os_error();
-                unsafe { CloseHandle(token); }
+                unsafe {
+                    CloseHandle(token);
+                }
                 return Err(error).context("Find shutdown privilege");
             }
             let requested = TOKEN_PRIVILEGES {
@@ -115,15 +146,26 @@ mod windows {
             };
             let mut previous = TOKEN_PRIVILEGES::default();
             let mut returned = 0;
-            unsafe { SetLastError(0); }
+            unsafe {
+                SetLastError(0);
+            }
             let ok = unsafe {
-                AdjustTokenPrivileges(token, 0, &requested, size_of::<TOKEN_PRIVILEGES>() as u32,
-                    &mut previous, &mut returned)
+                AdjustTokenPrivileges(
+                    token,
+                    0,
+                    &requested,
+                    size_of::<TOKEN_PRIVILEGES>() as u32,
+                    &mut previous,
+                    &mut returned,
+                )
             };
             let error = unsafe { GetLastError() };
             if ok == 0 || error != 0 {
-                unsafe { CloseHandle(token); }
-                return Err(io::Error::from_raw_os_error(error as i32)).context("Enable existing shutdown privilege");
+                unsafe {
+                    CloseHandle(token);
+                }
+                return Err(io::Error::from_raw_os_error(error as i32))
+                    .context("Enable existing shutdown privilege");
             }
             Ok(Self { token, previous })
         }
@@ -133,7 +175,14 @@ mod windows {
         fn drop(&mut self) {
             unsafe {
                 if self.previous.PrivilegeCount != 0 {
-                    AdjustTokenPrivileges(self.token, 0, &self.previous, 0, ptr::null_mut(), ptr::null_mut());
+                    AdjustTokenPrivileges(
+                        self.token,
+                        0,
+                        &self.previous,
+                        0,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    );
                 }
                 CloseHandle(self.token);
             }
@@ -150,7 +199,8 @@ mod windows {
                 }
             }
             PowerAction::Shutdown => {
-                let reason = SHTDN_REASON_FLAG_PLANNED | SHTDN_REASON_MAJOR_APPLICATION
+                let reason = SHTDN_REASON_FLAG_PLANNED
+                    | SHTDN_REASON_MAJOR_APPLICATION
                     | SHTDN_REASON_MINOR_OTHER;
                 if unsafe { ExitWindowsEx(EWX_POWEROFF, reason) } == 0 {
                     return Err(io::Error::last_os_error()).context("Request Windows shutdown");

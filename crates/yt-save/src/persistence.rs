@@ -46,6 +46,7 @@ mod session_annotations;
 mod settings;
 mod storage_profiles;
 mod subscription_dashboard;
+mod subscription_kind;
 mod subscriptions;
 mod subtitle_preferences;
 mod theme_preferences;
@@ -54,6 +55,7 @@ mod workflow_policy;
 pub use download_sessions::DownloadSessionSettings;
 pub use library_organization::LibraryCollection;
 pub use session_annotations::SessionAnnotation;
+pub use subscription_kind::SubscriptionKind;
 pub use theme_preferences::{AccentColor, ColorMode};
 
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 1;
@@ -228,6 +230,7 @@ impl Store {
                     queue_rank INTEGER NOT NULL DEFAULT 0,
                     priority INTEGER NOT NULL DEFAULT 0,
                     queue_rule_host_limit INTEGER,
+                    playlist_concurrency_limit INTEGER,
                     retry_attempts INTEGER NOT NULL DEFAULT 0,
                     next_retry_at INTEGER,
                     subtitle_languages TEXT NOT NULL DEFAULT 'en',
@@ -238,6 +241,8 @@ impl Store {
                     selected_format_id TEXT,
                     download_speed_limit_bytes_per_second INTEGER NOT NULL DEFAULT 0,
                     filename_template TEXT NOT NULL DEFAULT '{title} [{id}]',
+                    separate_playlist_folder INTEGER NOT NULL DEFAULT 1 CHECK (separate_playlist_folder IN (0, 1)),
+                    output_playlist_index INTEGER CHECK (output_playlist_index BETWEEN 1 AND 999999),
                     collision_policy TEXT NOT NULL DEFAULT 'preserve',
                     media_id TEXT,
                     media_identity TEXT,
@@ -342,6 +347,7 @@ impl Store {
             download_sessions::initialize(connection)?;
             session_annotations::initialize(connection)?;
             library_organization::initialize(connection)?;
+            subscription_kind::initialize(connection)?;
             playlist_snapshots::initialize(connection)?;
             let has_archive_chapter_paths = {
                 let mut statement = connection.prepare("PRAGMA table_info(media_archive)")?;
@@ -435,6 +441,8 @@ impl Store {
                 ("selected_format_id", "TEXT"),
                 ("download_speed_limit_bytes_per_second", "INTEGER NOT NULL DEFAULT 0"),
                 ("filename_template", "TEXT NOT NULL DEFAULT '{title} [{id}]'"),
+                ("separate_playlist_folder", "INTEGER NOT NULL DEFAULT 1 CHECK (separate_playlist_folder IN (0, 1))"),
+                ("output_playlist_index", "INTEGER CHECK (output_playlist_index BETWEEN 1 AND 999999)"),
                 ("collision_policy", "TEXT NOT NULL DEFAULT 'preserve'"),
                 ("media_id", "TEXT"),
                 ("media_identity", "TEXT"),
@@ -452,6 +460,7 @@ impl Store {
                 ("verification_summary", "TEXT"),
                 ("embed_subtitles", "INTEGER NOT NULL DEFAULT 0"),
                 ("queue_rule_host_limit", "INTEGER"),
+                ("playlist_concurrency_limit", "INTEGER"),
             ] {
                 let exists = {
                     let mut statement = connection.prepare("PRAGMA table_info(downloads)")?;
@@ -521,6 +530,17 @@ impl Store {
 
 fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Result<()> {
     anyhow::ensure!(
+        record.output_playlist_index.is_none_or(|index| (1..=999_999).contains(&index)),
+        "output playlist index must be between 1 and 999999"
+    );
+    anyhow::ensure!(
+        record.playlist_concurrency_limit.is_none_or(|limit| {
+            (1..=MAX_CONCURRENT_PER_HOST).contains(&limit)
+                && record.playlist_group_id.as_ref().is_some_and(|id| !id.trim().is_empty())
+        }),
+        "playlist concurrency requires a group and a limit between 1 and 8"
+    );
+    anyhow::ensure!(
         record
             .queue_rule_host_limit
             .is_none_or(|limit| (1..=MAX_CONCURRENT_PER_HOST).contains(&limit)),
@@ -549,7 +569,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
             selected_format_id, download_speed_limit_bytes_per_second,
             schedule_repeat_interval_seconds, filename_template, collision_policy, media_id, media_identity,
-            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
+            video_codec, video_container, range_start_seconds, range_end_seconds, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary, separate_playlist_folder, playlist_concurrency_limit, output_playlist_index
         ) VALUES (
             :id, :url, :title, :source, :status, :progress, :downloaded,
             :total, :speed, :eta, :output, :error, :created, :updated,
@@ -562,7 +582,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             :subtitle_languages, :subtitle_format, :include_auto_subtitles, :scheduled_at,
             :selected_format_id, :speed_limit, :schedule_repeat_interval_seconds,
             :filename_template, :collision_policy, :media_id, :media_identity, :video_codec, :video_container,
-            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy, :embed_thumbnail, :queue_rule_host_limit, :verification_summary
+            :range_start, :range_end, :embed_metadata, :split_chapters, :chapter_paths, :embed_subtitles, :video_fallback_policy, :embed_thumbnail, :queue_rule_host_limit, :verification_summary, :separate_playlist_folder, :playlist_concurrency_limit, :output_playlist_index
         ) ON CONFLICT(id) DO UPDATE SET
             url=excluded.url, title=excluded.title, source=excluded.source,
             status=excluded.status, progress=excluded.progress,
@@ -593,7 +613,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             media_identity=excluded.media_identity, video_codec=excluded.video_codec,
             video_container=excluded.video_container, range_start_seconds=excluded.range_start_seconds,
             range_end_seconds=excluded.range_end_seconds, embed_metadata=excluded.embed_metadata,
-            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy, embed_thumbnail=excluded.embed_thumbnail, queue_rule_host_limit=excluded.queue_rule_host_limit, verification_summary=excluded.verification_summary",
+            split_chapters=excluded.split_chapters, chapter_paths=excluded.chapter_paths, embed_subtitles=excluded.embed_subtitles, video_fallback_policy=excluded.video_fallback_policy, embed_thumbnail=excluded.embed_thumbnail, queue_rule_host_limit=excluded.queue_rule_host_limit, verification_summary=excluded.verification_summary, separate_playlist_folder=excluded.separate_playlist_folder, playlist_concurrency_limit=excluded.playlist_concurrency_limit, output_playlist_index=excluded.output_playlist_index",
         named_params! {
             ":id": record.id,
             ":url": record.url,
@@ -630,6 +650,8 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
                 record.download_speed_limit_bytes_per_second,
             ))?,
             ":filename_template": filename_template,
+            ":separate_playlist_folder": record.separate_playlist_folder,
+            ":output_playlist_index": record.output_playlist_index.map(i64::from),
             ":collision_policy": record.collision_policy.as_database_value(),
             ":media_id": record.media_id,
             ":media_identity": media_archive::media_identity(record),
@@ -645,6 +667,7 @@ fn save_download_record(connection: &Connection, record: &DownloadRecord) -> Res
             ":split_chapters": record.split_chapters,
             ":chapter_paths": serde_json::to_string(&record.chapter_paths)?,
             ":queue_rule_host_limit": record.queue_rule_host_limit.map(|limit| limit as i64),
+            ":playlist_concurrency_limit": record.playlist_concurrency_limit.map(|limit| limit as i64),
         },
     )?;
     Ok(())
@@ -709,16 +732,33 @@ fn first_eligible_queued_download_id(
     // claimed rows inside this transaction so concurrent claims see each other.
     let mut active_counts = active_host_counts.clone();
     let mut active_caps = HashMap::<String, usize>::new();
+    let mut group_counts = HashMap::<String, usize>::new();
+    let mut group_caps = HashMap::<String, usize>::new();
     {
         let mut statement = connection.prepare(
-            "SELECT url, queue_rule_host_limit FROM downloads
+            "SELECT url, queue_rule_host_limit, playlist_group_id, playlist_concurrency_limit FROM downloads
              WHERE status IN ('Analyzing', 'Downloading', 'Post-processing', 'Pausing', 'Canceling')",
         )?;
-        let rows = statement
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, host_limit_from_row(row, 1)?)))?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                host_limit_from_row(row, 1)?,
+                row.get::<_, Option<String>>(2)?,
+                host_limit_from_row(row, 3)?,
+            ))
+        })?;
         let mut db_counts = HashMap::<String, usize>::new();
         for row in rows {
-            let (url, limit) = row?;
+            let (url, limit, group, group_limit) = row?;
+            if let Some(group) = group.filter(|id| !id.trim().is_empty()) {
+                *group_counts.entry(group.clone()).or_default() += 1;
+                if let Some(limit) = group_limit {
+                    group_caps
+                        .entry(group)
+                        .and_modify(|cap| *cap = (*cap).min(limit))
+                        .or_insert(limit);
+                }
+            }
             let host = normalized_host_key(&url).unwrap_or_default();
             *db_counts.entry(host.clone()).or_default() += 1;
             if let Some(limit) = limit {
@@ -730,16 +770,31 @@ fn first_eligible_queued_download_id(
         }
     }
     let mut statement = connection.prepare(
-        "SELECT id, url, queue_rule_host_limit FROM downloads WHERE status = 'Queued'
+        "SELECT id, url, queue_rule_host_limit, playlist_group_id, playlist_concurrency_limit
+         FROM downloads WHERE status = 'Queued'
          ORDER BY priority DESC, queue_rank ASC, rowid ASC",
     )?;
     let rows = statement.query_map([], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, host_limit_from_row(row, 2)?))
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            host_limit_from_row(row, 2)?,
+            row.get::<_, Option<String>>(3)?,
+            host_limit_from_row(row, 4)?,
+        ))
     })?;
     for row in rows {
-        let (id, url, job_cap) = row?;
+        let (id, url, job_cap, group, group_limit) = row?;
         if excluded_ids.contains(&id) {
             continue;
+        }
+        if let Some(group) = group.as_deref().filter(|id| !id.trim().is_empty()) {
+            let limit = group_limit
+                .unwrap_or(usize::MAX)
+                .min(group_caps.get(group).copied().unwrap_or(usize::MAX));
+            if group_counts.get(group).copied().unwrap_or_default() >= limit {
+                continue;
+            }
         }
         let host_key = normalized_host_key(&url).unwrap_or_default();
         let limit = per_host_limit
@@ -786,7 +841,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary, separate_playlist_folder, playlist_concurrency_limit, output_playlist_index
          FROM downloads WHERE id = :id",
     )?;
     let record = statement
@@ -807,6 +862,7 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 created_at: row.get(12)?,
                 updated_at: row.get(13)?,
                 playlist_index: row.get(14)?,
+                output_playlist_index: row.get(52)?,
                 playlist_group_id: row.get(15)?,
                 playlist_group_title: row.get(16)?,
                 download_mode: download_mode_from_row(row, 17)?,
@@ -826,6 +882,8 @@ fn load_download_by_id(connection: &Connection, id: &str) -> Result<Option<Downl
                 download_speed_limit_bytes_per_second: download_speed_limit_from_row(row, 31)?,
                 schedule_repeat_interval_seconds: row.get(32)?,
                 filename_template: normalized_filename_template_from_row(row, 33)?,
+                separate_playlist_folder: row.get(50)?,
+                playlist_concurrency_limit: host_limit_from_row(row, 51)?,
                 collision_policy: collision_policy_from_row(row, 34)?,
                 media_id: row.get(35)?,
                 video_codec: video_codec_from_row(row, 36)?,
@@ -868,7 +926,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
                 subtitle_languages, subtitle_format, include_auto_subtitles, scheduled_at,
                 selected_format_id, download_speed_limit_bytes_per_second,
                 schedule_repeat_interval_seconds, filename_template, collision_policy, media_id,
-                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary
+                video_codec, video_container, range_start_seconds, range_end_seconds, notes, tags, embed_metadata, split_chapters, chapter_paths, embed_subtitles, video_fallback_policy, embed_thumbnail, queue_rule_host_limit, verification_summary, separate_playlist_folder, playlist_concurrency_limit, output_playlist_index
          FROM downloads
         ORDER BY CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN 0 ELSE 1 END,
                   CASE WHEN status IN ('Queued', 'Waiting for retry', 'Paused', 'Waiting for schedule') THEN priority ELSE 0 END DESC,
@@ -893,6 +951,7 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             created_at: row.get(12)?,
             updated_at: row.get(13)?,
             playlist_index: row.get(14)?,
+            output_playlist_index: row.get(52)?,
             playlist_group_id: row.get(15)?,
             playlist_group_title: row.get(16)?,
             download_mode: download_mode_from_row(row, 17)?,
@@ -912,6 +971,8 @@ fn load_downloads(connection: &Connection) -> Result<Vec<DownloadRecord>> {
             download_speed_limit_bytes_per_second: download_speed_limit_from_row(row, 31)?,
             schedule_repeat_interval_seconds: row.get(32)?,
             filename_template: normalized_filename_template_from_row(row, 33)?,
+            separate_playlist_folder: row.get(50)?,
+            playlist_concurrency_limit: host_limit_from_row(row, 51)?,
             collision_policy: collision_policy_from_row(row, 34)?,
             media_id: row.get(35)?,
             video_codec: video_codec_from_row(row, 36)?,

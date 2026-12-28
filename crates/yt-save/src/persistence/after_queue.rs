@@ -45,6 +45,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::app::after_queue::CompletionSound;
+    use crate::app::power_action::PowerAction;
 
     #[tokio::test]
     async fn after_queue_actions_persist_and_ignore_stale_writes() {
@@ -56,6 +57,7 @@ mod tests {
             open_destination: true,
             exit_application: true,
             sound: CompletionSound::SystemInformation,
+            power_action: PowerAction::Sleep,
         };
         store.set_after_queue_actions(actions, 20).await.unwrap();
         store.set_after_queue_actions(AfterQueueActions::default(), 10).await.unwrap();

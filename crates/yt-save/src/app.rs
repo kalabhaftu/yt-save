@@ -34,8 +34,11 @@ mod local_metadata;
 mod local_trim;
 mod media_tools;
 mod metadata_copy;
+mod operation_gate;
 mod organization;
 mod playlist_queue_rules;
+pub(crate) mod power_action;
+mod power_controller;
 mod preflight;
 mod queue_rules;
 mod sessions;
@@ -102,6 +105,8 @@ enum UiEvent {
         result: std::result::Result<Vec<LibraryCacheEntry>, String>,
     },
     Status(String),
+    PowerPrompt(power_action::PowerAction),
+    Power(power_controller::PowerEvent),
     CookieAuthState {
         generation: u64,
         url: String,
@@ -135,6 +140,14 @@ enum UiEvent {
         select_range: Option<(i64, i64)>,
         result: std::result::Result<Box<MediaMetadata>, String>,
     },
+}
+
+#[derive(Default)]
+struct PowerUiState {
+    pending: Option<power_action::PowerAction>,
+    cancel: Option<watch::Sender<bool>>,
+    shutdown_ack: Option<watch::Sender<bool>>,
+    shutdown_requested: bool,
 }
 
 enum LibraryOrganizationAction {
@@ -185,6 +198,20 @@ struct StagedAppInstaller {
 }
 
 type ActiveJobs = Arc<Mutex<std::collections::HashMap<String, Arc<watch::Sender<JobSignal>>>>>;
+
+fn admit_operation(
+    gate: &operation_gate::OperationGate,
+    events: &mpsc::UnboundedSender<UiEvent>,
+) -> Option<operation_gate::OperationGuard> {
+    match gate.try_admit() {
+        Ok(guard) => Some(guard),
+        Err(reason) => {
+            let _ =
+                events.send(UiEvent::Status(format!("Work cannot start right now: {reason:?}.")));
+            None
+        }
+    }
+}
 type ActiveHostCounts = Arc<Mutex<HashMap<String, usize>>>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -256,6 +283,7 @@ struct PlaylistSelectionState {
 
 #[derive(Clone)]
 struct PlaylistPageLoader {
+    operation_gate: operation_gate::OperationGate,
     selection_state: Arc<Mutex<Option<PlaylistSelectionState>>>,
     engine: DownloadEngine,
     handle: tokio::runtime::Handle,
@@ -279,6 +307,7 @@ struct PlaylistSubscriptionCheckResult {
 }
 
 struct PlaylistSubscriptionSchedulerState {
+    operation_gate: operation_gate::OperationGate,
     queue_wake: Arc<Notify>,
     dispatch_gate: Arc<AsyncMutex<()>>,
     current_download_presets: Arc<Mutex<DownloadPresets>>,
@@ -520,6 +549,10 @@ fn playlist_subscription_auto_queue_items(
             record.download_speed_limit_bytes_per_second =
                 presets.download_speed_limit_bytes_per_second;
             record.filename_template = filename_template.to_owned();
+            if filename_template.contains("{playlist_index}") {
+                record.output_playlist_index = entry.playlist_index.and_then(|index| u32::try_from(index).ok()).filter(|index| (1..=999_999).contains(index));
+            }
+            record.separate_playlist_folder = false;
             record.download_directory = download_directory.to_owned();
             PlaylistSubscriptionQueueItem { media_key: entry.media_key.clone(), record }
         })
@@ -593,6 +626,7 @@ fn playlist_subscription_check_status(result: PlaylistSubscriptionCheckResult) -
 fn playlist_subscription_rows(
     subscriptions: &[PlaylistSubscription],
     selected_id: &str,
+    kinds: &HashMap<String, crate::persistence::SubscriptionKind>,
 ) -> Vec<PlaylistSubscriptionRowData> {
     subscriptions
         .iter()
@@ -609,7 +643,12 @@ fn playlist_subscription_rows(
             PlaylistSubscriptionRowData {
                 id: SharedString::from(subscription.id.as_str()),
                 title: SharedString::from(subscription.title.as_str()),
-                source: SharedString::from(subscription.source.as_str()),
+                source: format!(
+                    "{} · {}",
+                    kinds.get(&subscription.id).copied().unwrap_or_default().label(),
+                    subscription.source
+                )
+                .into(),
                 url: SharedString::from(subscription.url.as_str()),
                 summary: SharedString::from(summary),
                 check_frequency: SharedString::from(subscription_check_frequency_label(
@@ -706,6 +745,10 @@ fn request_playlist_page(
             "Load no more than {PLAYLIST_PAGE_SIZE} playlist entries per request."
         ));
     }
+    let operation = loader
+        .operation_gate
+        .try_admit()
+        .map_err(|_| "Playlist loading is unavailable during a system power action.".to_owned())?;
     let source_url = {
         let mut state = loader
             .selection_state
@@ -731,6 +774,7 @@ fn request_playlist_page(
     let engine = loader.engine.clone();
     let events = loader.events.clone();
     loader.handle.spawn(async move {
+        let _operation = operation;
         let result = engine
             .inspect_playlist_page(&source_url, start_index, end_index)
             .await
@@ -803,7 +847,9 @@ async fn refresh_playlist_subscription_view(
         });
         review.clone()
     };
-    let subscription_rows = playlist_subscription_rows(&subscriptions, &selected_id);
+    let kinds = store.subscription_kinds().await?;
+    let selected_kind = kinds.get(&selected_id).copied().unwrap_or_default();
+    let subscription_rows = playlist_subscription_rows(&subscriptions, &selected_id, &kinds);
     let entry_rows = playlist_subscription_entry_rows(
         &review_snapshot.entries,
         &review_snapshot.selected_media_keys,
@@ -881,6 +927,7 @@ async fn refresh_playlist_subscription_view(
             window.set_playlist_subscriptions(ModelRc::new(VecModel::from(subscription_rows)));
             window.set_playlist_subscription_entries(ModelRc::new(VecModel::from(entry_rows)));
             window.set_selected_subscription_id(selected_id.into());
+            window.set_selected_subscription_kind(selected_kind.label().into());
             window.set_subscription_check_frequency(
                 selected_subscription
                     .as_ref()
@@ -999,12 +1046,18 @@ async fn perform_playlist_subscription_check(
             .into_owned();
             let directory_title = metadata.title.clone();
             let directory_subscription_id = subscription.id.clone();
+            let separate_folder = store.load_separate_playlist_folder().await?;
             let directory = tokio::task::spawn_blocking(move || {
-                create_playlist_subscription_directory(
-                    Path::new(&configured_directory),
-                    &directory_title,
-                    &directory_subscription_id,
-                )
+                if separate_folder {
+                    create_playlist_subscription_directory(
+                        Path::new(&configured_directory),
+                        &directory_title,
+                        &directory_subscription_id,
+                    )
+                } else {
+                    ensure_organized_directory_exists(Path::new(&configured_directory))?;
+                    validate_download_directory(Path::new(&configured_directory))
+                }
             })
             .await
             .context("join playlist subscription destination creation")??;
@@ -1034,6 +1087,18 @@ async fn perform_playlist_subscription_check(
                 item.record.subtitle_languages.clone_from(&subtitle_settings.0);
                 item.record.subtitle_format = subtitle_settings.1;
                 item.record.include_auto_subtitles = subtitle_settings.2;
+            }
+            let mut records: Vec<_> = items.iter().map(|item| item.record.clone()).collect();
+            playlist_queue_rules::apply(
+                store,
+                &mut records,
+                organize_media_folders,
+                group_downloads_by_site,
+                named_preset.is_some(),
+            )
+            .await?;
+            for (item, record) in items.iter_mut().zip(records) {
+                item.record = record;
             }
             items
         }
@@ -1081,6 +1146,7 @@ async fn run_playlist_subscription_scheduler(
     state: PlaylistSubscriptionSchedulerState,
 ) {
     let PlaylistSubscriptionSchedulerState {
+        operation_gate,
         queue_wake,
         dispatch_gate,
         current_download_presets,
@@ -1107,6 +1173,12 @@ async fn run_playlist_subscription_scheduler(
         if due_subscriptions.is_empty() {
             continue;
         }
+        if check_active.load(Ordering::Acquire) {
+            continue;
+        }
+        let Ok(_operation) = operation_gate.try_admit() else {
+            continue;
+        };
         let Some(check_guard) =
             PlaylistSubscriptionCheckGuard::start(&check_active, weak_window.clone())
         else {
@@ -1262,6 +1334,7 @@ pub fn run() -> Result<()> {
         .thread_name("yt-save-worker")
         .build()
         .context("create background runtime")?;
+    let operation_gate = operation_gate::OperationGate::default();
     if let Err(error) = backup::apply_staged_configuration(&store, &paths.data_local, &runtime) {
         error!(%error, "apply staged portable configuration");
         let notice = "The pending portable configuration could not be applied. It remains in the application data folder as pending-configuration.json.";
@@ -1309,6 +1382,8 @@ pub fn run() -> Result<()> {
     let filename_template = runtime.block_on(store.load_filename_template())?;
     let organize_media_folders = runtime.block_on(store.load_organize_media_folders())?;
     let group_downloads_by_site = runtime.block_on(store.load_group_downloads_by_site())?;
+    let separate_playlist_folder =
+        Arc::new(AtomicBool::new(runtime.block_on(store.load_separate_playlist_folder())?));
     let current_download_presets = Arc::new(Mutex::new(download_presets));
     let current_filename_template = Arc::new(Mutex::new(filename_template.clone()));
     let saved_download_presets =
@@ -1462,6 +1537,7 @@ pub fn run() -> Result<()> {
     window.set_skip_duplicate_media(runtime.block_on(store.load_skip_duplicate_media())?);
     window.set_organize_media_folders(organize_media_folders);
     window.set_group_downloads_by_site(group_downloads_by_site);
+    window.set_separate_playlist_folder(separate_playlist_folder.load(Ordering::Acquire));
     window.set_audio_only(download_presets.mode == DownloadMode::AudioOnly);
     window.set_video_only(download_presets.mode == DownloadMode::VideoOnly);
     window.set_subtitle_only(download_presets.mode == DownloadMode::SubtitlesOnly);
@@ -1496,6 +1572,7 @@ pub fn run() -> Result<()> {
     window.set_after_queue_notification(after_queue_actions.show_notification);
     window.set_after_queue_open_destination(after_queue_actions.open_destination);
     window.set_after_queue_exit(after_queue_actions.exit_application);
+    window.set_after_queue_power(after_queue_actions.power_action.label().into());
     window.set_after_queue_sound(after_queue_actions.sound.label().into());
     window.set_scheduled_limits_enabled(scheduled_limits.enabled());
     window.set_scheduled_limits_start(scheduled_limits.start().into());
@@ -1552,6 +1629,71 @@ pub fn run() -> Result<()> {
     let event_initial_records = saved_downloads;
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let shutdown_started = Arc::new(AtomicBool::new(false));
+    let power_ui = Arc::new(Mutex::new(PowerUiState::default()));
+    let event_power_ui = power_ui.clone();
+    let power_cancel_ui = power_ui.clone();
+    let power_cancel_weak = window.as_weak();
+    window.on_power_countdown_cancel_requested(move || {
+        let Ok(mut state) = power_cancel_ui.lock() else {
+            return;
+        };
+        if state.shutdown_requested {
+            if let Some(ack) = state.shutdown_ack.take() {
+                ack.send_replace(true);
+            }
+            state.shutdown_requested = false;
+            state.cancel = None;
+            if let Some(window) = power_cancel_weak.upgrade() {
+                window.set_power_countdown_visible(false);
+                window.set_power_shutdown_requested(false);
+                window.set_status_message(
+                    "Shutdown cancellation acknowledged. Work can resume.".into(),
+                );
+            }
+        } else if let Some(cancel) = state.cancel.as_ref() {
+            cancel.send_replace(true);
+        } else {
+            state.pending = None;
+            if let Some(window) = power_cancel_weak.upgrade() {
+                window.set_power_countdown_visible(false);
+                window.set_power_confirmation_required(false);
+            }
+        }
+    });
+    let power_confirm_ui = power_ui.clone();
+    let power_confirm_store = store.clone();
+    let power_confirm_gate = operation_gate.clone();
+    let power_confirm_shutdown = shutdown_started.clone();
+    let power_confirm_events = events_tx.clone();
+    let power_confirm_handle = handle.clone();
+    window.on_power_countdown_confirm_requested(move || {
+        let Ok(mut state) = power_confirm_ui.lock() else { return; };
+        let Some(action) = state.pending.take() else { return; };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (ack_tx, ack_rx) = watch::channel(false);
+        state.cancel = Some(cancel_tx);
+        state.shutdown_ack = Some(ack_tx);
+        drop(state);
+        let store = power_confirm_store.clone();
+        let gate = power_confirm_gate.clone();
+        let shutdown = power_confirm_shutdown.clone();
+        let events = power_confirm_events.clone();
+        power_confirm_handle.spawn(async move {
+            let (power_tx, mut power_rx) = mpsc::unbounded_channel();
+            let forward = tokio::spawn(async move {
+                while let Some(event) = power_rx.recv().await {
+                    let _ = events.send(UiEvent::Power(event));
+                }
+            });
+            let policy_store = store.clone();
+            power_controller::run(action, true, store, gate, shutdown, cancel_rx, ack_rx, power_tx, move |action| {
+                let store = policy_store.clone();
+                async move { Ok(store.load_after_queue_actions().await?.power_action == action) }
+            }).await;
+            let _ = forward.await;
+        });
+    });
     let theme_store = store.clone();
     let theme_events = events_tx.clone();
     let theme_handle = handle.clone();
@@ -1611,7 +1753,6 @@ pub fn run() -> Result<()> {
     let clipboard_popup_work_area = Arc::new(Mutex::new(None::<WorkArea>));
     #[cfg(windows)]
     clipboard_popup::configure_clipboard_popup_window(&popup, clipboard_popup_work_area.clone());
-    let shutdown_started = Arc::new(AtomicBool::new(false));
     // Sample queue health independently of progress events. Probe tools less often.
     let health_store = store.clone();
     let health_window = window.as_weak();
@@ -1988,6 +2129,49 @@ pub fn run() -> Result<()> {
                         }
                         Err(message) => error!(%message, "scan completed media for library view"),
                     }
+                }
+                UiEvent::PowerPrompt(action) => {
+                    if let Ok(mut state) = event_power_ui.lock()
+                        && state.pending.is_none() && state.cancel.is_none() && !state.shutdown_requested
+                    {
+                            state.pending = Some(action);
+                            let weak = weak_window.clone();
+                            let _ = slint::invoke_from_event_loop(move || {
+                                if let Some(window) = weak.upgrade() {
+                                    window.window().set_minimized(false);
+                                    if let Err(error) = window.show() {
+                                        error!(%error, "show power confirmation window");
+                                    }
+                                    window.set_power_countdown_message(format!("Confirm {} after this queue. A 30-second cancellable countdown will follow.", action.label()).into());
+                                    window.set_power_confirmation_required(true);
+                                    window.set_power_countdown_visible(true);
+                                }
+                            });
+                    }
+                }
+                UiEvent::Power(event) => {
+                    use power_controller::PowerEvent;
+                    let (message, visible, shutdown_requested) = match event {
+                        PowerEvent::Countdown { action, seconds } => (format!("{} in {seconds} seconds. New work cancels this action.", action.label()), true, false),
+                        PowerEvent::Requesting(action) => (format!("Requesting {} from Windows…", action.label()), true, false),
+                        PowerEvent::ShutdownRequested => ("Windows accepted the shutdown request. If you canceled shutdown in Windows, confirm here to resume work.".to_owned(), true, true),
+                        PowerEvent::SleepReturned => ("Windows sleep request finished.".to_owned(), false, false),
+                        PowerEvent::Canceled(message) | PowerEvent::Failed(message) => (message, false, false),
+                    };
+                    if let Ok(mut state) = event_power_ui.lock() {
+                        state.shutdown_requested = shutdown_requested;
+                        if !visible { state.cancel = None; state.shutdown_ack = None; state.pending = None; }
+                    }
+                    let weak = weak_window.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(window) = weak.upgrade() {
+                            window.set_power_countdown_message(message.clone().into());
+                            window.set_power_confirmation_required(false);
+                            window.set_power_shutdown_requested(shutdown_requested);
+                            window.set_power_countdown_visible(visible);
+                            window.set_status_message(message.into());
+                        }
+                    });
                 }
                 UiEvent::Status(message) => {
                     let weak = weak_window.clone();
@@ -2614,6 +2798,7 @@ pub fn run() -> Result<()> {
 
     #[cfg(windows)]
     cookie_login::configure_cookie_auth(CookieAuthContext {
+        operation_gate: operation_gate.clone(),
         main_window: &window,
         login_window: &cookie_login_window,
         cookie_store: cookie_store.clone(),
@@ -2661,6 +2846,7 @@ pub fn run() -> Result<()> {
     let preflight_engine = engine.clone();
     let preflight_handle = handle.clone();
     let preflight_state = preflight_media.clone();
+    let preflight_operation_gate = operation_gate.clone();
     window.on_preflight_requested(move || {
         let Some(window) = preflight_window.upgrade() else {
             return;
@@ -2702,6 +2888,12 @@ pub fn run() -> Result<()> {
                 return;
             }
         };
+        let Ok(operation) = preflight_operation_gate.try_admit() else {
+            window.set_preflight_summary(
+                "A power action is pending or operation state is unavailable.".into(),
+            );
+            return;
+        };
         let directory = PathBuf::from(window.get_download_directory().as_str());
         window.set_preflight_summary("Checking local settings and dependencies...".into());
         let weak = preflight_window.clone();
@@ -2711,6 +2903,7 @@ pub fn run() -> Result<()> {
         let mut paths = paths;
         paths.yt_dlp = preflight_engine.current_yt_dlp_path();
         preflight_handle.spawn(async move {
+            let _operation = operation;
             let summary =
                 preflight::summary(metadata, url, presets, directory, format, store, paths).await;
             let _ = slint::invoke_from_event_loop(move || {
@@ -2725,12 +2918,19 @@ pub fn run() -> Result<()> {
             });
         });
     });
+    let analyze_operation_gate = operation_gate.clone();
     window.on_analyze_requested(move |submitted_url| {
         if analyze_shutdown_started.load(Ordering::Acquire) {
             let _ = analyze_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
             return;
         }
+        let Ok(operation) = analyze_operation_gate.try_admit() else {
+            let _ = analyze_events.send(UiEvent::Status(
+                "A power action is pending or operation state is unavailable.".to_owned(),
+            ));
+            return;
+        };
         let request_id = analyze_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let _ = analyze_events.send(UiEvent::ClearPreview { request_id });
         let display_url = submitted_url.to_string();
@@ -2765,6 +2965,7 @@ pub fn run() -> Result<()> {
         let weak = analyze_window.clone();
         let events = analyze_events.clone();
         analyze_handle.spawn(async move {
+            let _operation = operation;
             let rules = match store.load_download_intent_rules().await {
                 Ok(rules) => rules,
                 Err(error) => {
@@ -2846,6 +3047,7 @@ pub fn run() -> Result<()> {
         active_jobs.clone(),
         update_dispatch_gate.clone(),
         DispatcherLifecycle {
+            operation_gate: operation_gate.clone(),
             handle: handle.clone(),
             window: window.as_weak(),
             subscription_check_active: playlist_subscription_check_active.clone(),
@@ -2865,11 +3067,16 @@ pub fn run() -> Result<()> {
     let update_shutdown_started = shutdown_started.clone();
     let update_dependencies = dependencies.clone();
     let update_running = updater_running.clone();
+    let yt_dlp_operation_gate = operation_gate.clone();
     window.on_yt_dlp_update_requested(move || {
         if update_shutdown_started.load(Ordering::Acquire) {
             let _ = update_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
             return;
         }
+        let Ok(operation) = yt_dlp_operation_gate.try_admit() else {
+            let _ = update_events.send(UiEvent::Status("A power action is pending or operation state is unavailable.".to_owned()));
+            return;
+        };
         if update_running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2882,6 +3089,7 @@ pub fn run() -> Result<()> {
         let running = update_running.clone();
         let shutdown = update_shutdown_started.clone();
         update_handle.spawn(async move {
+            let _operation = operation;
             let _ = events.send(UiEvent::DependencyUpdateState(true));
             let result = async {
                 let _dispatch_guard = dispatch_gate.lock().await;
@@ -2955,11 +3163,16 @@ pub fn run() -> Result<()> {
     let deno_shutdown = shutdown_started.clone();
     let deno_running = updater_running.clone();
     let deno_path = dependencies.deno.clone();
+    let deno_operation_gate = operation_gate.clone();
     window.on_deno_update_requested(move || {
         if deno_shutdown.load(Ordering::Acquire) {
             let _ = deno_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
             return;
         }
+        let Ok(operation) = deno_operation_gate.try_admit() else {
+            let _ = deno_events.send(UiEvent::Status("A power action is pending or operation state is unavailable.".to_owned()));
+            return;
+        };
         if deno_running.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2973,6 +3186,7 @@ pub fn run() -> Result<()> {
         let directory = user_deno_directory.clone();
         let _ = events.send(UiEvent::Status("Checking the official Deno stable release…".to_owned()));
         deno_handle.spawn(async move {
+            let _operation = operation;
             let _ = events.send(UiEvent::DependencyUpdateState(true));
             let result = async {
                 let _dispatch_guard = gate.lock().await;
@@ -3077,7 +3291,12 @@ pub fn run() -> Result<()> {
     let check_busy = app_update_busy.clone();
     let check_handle = handle.clone();
     let check_events = events_tx.clone();
+    let check_operation_gate = operation_gate.clone();
     window.on_app_update_check_requested(move || {
+        let Ok(operation) = check_operation_gate.try_admit() else {
+            let _ = check_events.send(UiEvent::Status("A power action is pending or operation state is unavailable.".to_owned()));
+            return;
+        };
         if check_busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -3104,6 +3323,7 @@ pub fn run() -> Result<()> {
         let release_state = check_release_state.clone();
         let running = check_busy.clone();
         check_handle.spawn(async move {
+            let _operation = operation;
             let result = crate::app_update::check_latest(
                 channel,
                 env!("YT_SAVE_PRODUCT_VERSION"),
@@ -3156,7 +3376,12 @@ pub fn run() -> Result<()> {
     let download_busy = app_update_busy.clone();
     let download_handle = handle.clone();
     let download_events = events_tx.clone();
+    let download_operation_gate = operation_gate.clone();
     window.on_app_update_download_requested(move || {
+        let Ok(operation) = download_operation_gate.try_admit() else {
+            let _ = download_events.send(UiEvent::Status("A power action is pending or operation state is unavailable.".to_owned()));
+            return;
+        };
         if download_busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -3186,6 +3411,7 @@ pub fn run() -> Result<()> {
         let running = download_busy.clone();
         let staged_state = download_installer_state.clone();
         download_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let kind = tokio::task::spawn_blocking(crate::app_update::detect_installed_installer)
                     .await
@@ -3244,7 +3470,12 @@ pub fn run() -> Result<()> {
     let install_store = store.clone();
     let install_engine = engine.clone();
     let install_window = window.as_weak();
+    let install_operation_gate = operation_gate.clone();
     window.on_app_update_install_requested(move || {
+        let Ok(operation) = install_operation_gate.try_admit() else {
+            let _ = install_events.send(UiEvent::Status("A power action is pending or operation state is unavailable.".to_owned()));
+            return;
+        };
         if install_busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -3272,6 +3503,7 @@ pub fn run() -> Result<()> {
             let running = install_busy.clone();
             let events = install_events.clone();
             install_handle.spawn(async move {
+                let _operation = operation;
                 let result = tokio::task::spawn_blocking(move || {
                     cancel_staged_update_helper(&helper_state)
                 })
@@ -3348,6 +3580,7 @@ pub fn run() -> Result<()> {
         let weak_window = install_window.clone();
         let event_handle = install_handle.clone();
         install_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let _dispatch_guard = gate.lock().await;
                 let active_count = active_jobs
@@ -3697,7 +3930,12 @@ pub fn run() -> Result<()> {
     let save_subscription_dispatch_gate = update_dispatch_gate.clone();
     let save_subscription_presets = current_download_presets.clone();
     let save_subscription_check_active = playlist_subscription_check_active.clone();
-    window.on_subscribe_playlist_requested(move || {
+    let save_subscription_operation_gate = operation_gate.clone();
+    window.on_subscribe_playlist_requested(move |kind| {
+        let Some(kind) = crate::persistence::SubscriptionKind::from_label(&kind) else {
+            let _ = save_subscription_events.send(UiEvent::Status("Invalid subscription type.".to_owned()));
+            return;
+        };
         if save_subscription_shutdown.load(Ordering::Acquire) {
             let _ = save_subscription_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -3707,6 +3945,12 @@ pub fn run() -> Result<()> {
         let Some(selection) = selection else {
             let _ = save_subscription_events
                 .send(UiEvent::Status("Analyze a playlist before saving a subscription.".to_owned()));
+            return;
+        };
+        let Ok(operation) = save_subscription_operation_gate.try_admit() else {
+            let _ = save_subscription_events.send(UiEvent::Status(
+                "Cannot save the subscription while power actions are being prepared.".to_owned(),
+            ));
             return;
         };
         let Some(check_guard) = PlaylistSubscriptionCheckGuard::start(
@@ -3728,6 +3972,7 @@ pub fn run() -> Result<()> {
         let dispatch_gate = save_subscription_dispatch_gate.clone();
         let current_download_presets = save_subscription_presets.clone();
         save_subscription_handle.spawn(async move {
+            let _operation = operation;
             let _check_guard = check_guard;
             match store.list_playlist_subscriptions().await {
                 Ok(subscriptions) => {
@@ -3760,16 +4005,12 @@ pub fn run() -> Result<()> {
                 }
             }
             let subscription_id = Uuid::new_v4().to_string();
-            if let Err(error) = store
-                .create_playlist_subscription(
-                    subscription_id.clone(),
-                    selection.source_url,
-                    selection.title,
-                    selection.source,
-                    now(),
-                )
-                .await
-            {
+            let created = if kind == crate::persistence::SubscriptionKind::Playlist {
+                store.create_playlist_subscription(subscription_id.clone(), selection.source_url, selection.title, selection.source, now()).await
+            } else {
+                store.create_typed_subscription(subscription_id.clone(), selection.source_url, selection.title, selection.source, now(), kind).await
+            };
+            if let Err(error) = created {
                 error!(%error, "save playlist subscription");
                 let _ = events.send(UiEvent::Status(format!(
                     "Could not save this playlist subscription: {error}"
@@ -3865,6 +4106,7 @@ pub fn run() -> Result<()> {
     let check_subscription_dispatch_gate = update_dispatch_gate.clone();
     let check_subscription_shutdown = shutdown_started.clone();
     let check_subscription_presets = current_download_presets.clone();
+    let check_subscription_operation_gate = operation_gate.clone();
     window.on_playlist_subscription_check_requested(move |id| {
         if check_subscription_shutdown.load(Ordering::Acquire) {
             let _ = check_subscription_events
@@ -3881,6 +4123,12 @@ pub fn run() -> Result<()> {
         let dispatch_gate = check_subscription_dispatch_gate.clone();
         let shutdown_started = check_subscription_shutdown.clone();
         let current_download_presets = check_subscription_presets.clone();
+        let Ok(operation) = check_subscription_operation_gate.try_admit() else {
+            let _ = events.send(UiEvent::Status(
+                "Cannot check the subscription while power actions are being prepared.".to_owned(),
+            ));
+            return;
+        };
         let Some(check_guard) = PlaylistSubscriptionCheckGuard::start(
             &check_subscription_active,
             check_subscription_window.clone(),
@@ -3892,6 +4140,7 @@ pub fn run() -> Result<()> {
             return;
         };
         check_subscription_handle.spawn(async move {
+            let _operation = operation;
             let _check_guard = check_guard;
             let _ =
                 events.send(UiEvent::Status("Checking the playlist for new entries…".to_owned()));
@@ -3937,7 +4186,14 @@ pub fn run() -> Result<()> {
     let frequency_subscription_window = window.as_weak();
     let frequency_subscription_events = events_tx.clone();
     let frequency_subscription_handle = handle.clone();
+    let on_playlist_subscription_frequency_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_frequency_requested(move |id, label| {
+        let Some(operation) = admit_operation(
+            &on_playlist_subscription_frequency_requested_gate,
+            &frequency_subscription_events,
+        ) else {
+            return;
+        };
         let id = id.to_string();
         if id.is_empty() {
             return;
@@ -3953,6 +4209,7 @@ pub fn run() -> Result<()> {
         let weak_window = frequency_subscription_window.clone();
         let events = frequency_subscription_events.clone();
         frequency_subscription_handle.spawn(async move {
+            let _operation = operation;
             match store
                 .set_playlist_subscription_check_interval(id.clone(), interval_seconds, now())
                 .await
@@ -3988,7 +4245,14 @@ pub fn run() -> Result<()> {
     let preset_subscription_window = window.as_weak();
     let preset_subscription_events = events_tx.clone();
     let preset_subscription_handle = handle.clone();
+    let on_playlist_subscription_preset_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_preset_requested(move |id, label| {
+        let Some(operation) = admit_operation(
+            &on_playlist_subscription_preset_requested_gate,
+            &preset_subscription_events,
+        ) else {
+            return;
+        };
         let id = id.to_string();
         if id.is_empty() {
             return;
@@ -4005,6 +4269,7 @@ pub fn run() -> Result<()> {
         let weak_window = preset_subscription_window.clone();
         let events = preset_subscription_events.clone();
         preset_subscription_handle.spawn(async move {
+            let _operation = operation;
             match store.set_playlist_subscription_download_preset(id.clone(), name).await {
                 Ok(()) => {
                     let _ = events
@@ -4030,7 +4295,13 @@ pub fn run() -> Result<()> {
     let retention_window = window.as_weak();
     let retention_events = events_tx.clone();
     let retention_handle = handle.clone();
+    let on_playlist_subscription_retention_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_retention_requested(move |id, label| {
+        let Some(operation) =
+            admit_operation(&on_playlist_subscription_retention_requested_gate, &retention_events)
+        else {
+            return;
+        };
         let limit = match label.as_str() {
             "Keep all" => None,
             "Latest 50" => Some(50),
@@ -4047,6 +4318,7 @@ pub fn run() -> Result<()> {
         let weak_window = retention_window.clone();
         let events = retention_events.clone();
         retention_handle.spawn(async move {
+            let _operation = operation;
             match store.set_playlist_subscription_pending_retention(id.clone(), limit, now()).await
             {
                 Ok(count) => {
@@ -4073,7 +4345,9 @@ pub fn run() -> Result<()> {
     let auto_queue_subscription_window = window.as_weak();
     let auto_queue_subscription_events = events_tx.clone();
     let auto_queue_subscription_handle = handle.clone();
+    let on_playlist_subscription_auto_queue_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_auto_queue_requested(move |id, enabled| {
+        let Some(operation) = admit_operation(&on_playlist_subscription_auto_queue_requested_gate, &auto_queue_subscription_events) else { return; };
         let id = id.to_string();
         if id.is_empty() {
             return;
@@ -4083,6 +4357,7 @@ pub fn run() -> Result<()> {
         let weak_window = auto_queue_subscription_window.clone();
         let events = auto_queue_subscription_events.clone();
         auto_queue_subscription_handle.spawn(async move {
+            let _operation = operation;
             match store
                 .set_playlist_subscription_auto_queue_new_entries(id.clone(), enabled)
                 .await
@@ -4115,13 +4390,16 @@ pub fn run() -> Result<()> {
     let delete_subscription_window = window.as_weak();
     let delete_subscription_events = events_tx.clone();
     let delete_subscription_handle = handle.clone();
+    let on_playlist_subscription_delete_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_delete_requested(move |id| {
+        let Some(operation) = admit_operation(&on_playlist_subscription_delete_requested_gate, &delete_subscription_events) else { return; };
         let id = id.to_string();
         let store = delete_subscription_store.clone();
         let review = delete_subscription_review.clone();
         let weak_window = delete_subscription_window.clone();
         let events = delete_subscription_events.clone();
         delete_subscription_handle.spawn(async move {
+            let _operation = operation;
             match store.delete_playlist_subscription(id.clone()).await {
                 Ok(true) => {
                     let _ = events.send(UiEvent::Status(
@@ -4191,7 +4469,14 @@ pub fn run() -> Result<()> {
     let dismiss_subscription_window = window.as_weak();
     let dismiss_subscription_events = events_tx.clone();
     let dismiss_subscription_handle = handle.clone();
+    let on_playlist_subscription_dismiss_selected_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_dismiss_selected_requested(move || {
+        let Some(operation) = admit_operation(
+            &on_playlist_subscription_dismiss_selected_requested_gate,
+            &dismiss_subscription_events,
+        ) else {
+            return;
+        };
         let snapshot = dismiss_subscription_review.lock().ok().map(|review| review.clone());
         let Some(snapshot) = snapshot else {
             return;
@@ -4206,6 +4491,7 @@ pub fn run() -> Result<()> {
         let keys = snapshot.selected_media_keys.into_iter().collect::<Vec<_>>();
         let id = snapshot.subscription_id;
         dismiss_subscription_handle.spawn(async move {
+            let _operation = operation;
             match store.dismiss_playlist_subscription_entries(id.clone(), keys, now()).await {
                 Ok(count) => {
                     let _ = events.send(UiEvent::Status(format!(
@@ -4239,7 +4525,9 @@ pub fn run() -> Result<()> {
     let queue_subscription_presets = current_download_presets.clone();
     let queue_subscription_dispatch_gate = update_dispatch_gate.clone();
     let queue_subscription_shutdown = shutdown_started.clone();
+    let on_playlist_subscription_queue_selected_requested_gate = operation_gate.clone();
     window.on_playlist_subscription_queue_selected_requested(move || {
+        let Some(operation) = admit_operation(&on_playlist_subscription_queue_selected_requested_gate, &queue_subscription_events) else { return; };
         if queue_subscription_shutdown.load(Ordering::Acquire) {
             let _ = queue_subscription_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -4387,6 +4675,7 @@ pub fn run() -> Result<()> {
         let shutdown = queue_subscription_shutdown.clone();
         let override_destination = queue_subscription_window.upgrade().is_some_and(|window| window.get_override_queue_rule_destination());
         handle.spawn(async move {
+            let _operation = operation;
             let named = match subscription_named_preset(&store, &subscription).await {
                 Ok(named) => named,
                 Err(error) => {
@@ -4420,6 +4709,10 @@ pub fn run() -> Result<()> {
             let subscription_id = subscription.id.clone();
             let subscription_url = subscription.url.clone();
             let organization_mode = presets.mode;
+            let separate_folder = match store.load_separate_playlist_folder().await {
+                Ok(value) => value,
+                Err(error) => { let _ = events.send(UiEvent::Status(format!("Could not read playlist folder preference: {error}"))); return; }
+            };
             let destination = match tokio::task::spawn_blocking(move || {
                 let directory = organized_download_directory(
                     Path::new(&directory),
@@ -4428,11 +4721,12 @@ pub fn run() -> Result<()> {
                     group_downloads_by_site,
                     &subscription_url,
                 );
-                create_playlist_subscription_directory(
-                    Path::new(&directory),
-                    &playlist_title,
-                    &subscription_id,
-                )
+                if separate_folder {
+                    create_playlist_subscription_directory(Path::new(&directory), &playlist_title, &subscription_id)
+                } else {
+                    ensure_organized_directory_exists(Path::new(&directory))?;
+                    validate_download_directory(Path::new(&directory))
+                }
             })
             .await
             {
@@ -4462,7 +4756,11 @@ pub fn run() -> Result<()> {
                     record.title = entry.title;
                     record.source = subscription.source.clone();
                     record.media_id = entry.media_id.clone();
+                    if filename_template.contains("{playlist_index}") {
+                        record.output_playlist_index = entry.playlist_index.and_then(|index| u32::try_from(index).ok()).filter(|index| (1..=999_999).contains(index));
+                    }
                     record.playlist_group_id = Some(group_id.clone());
+                    record.separate_playlist_folder = false;
                     record.playlist_group_title = Some(subscription.title.clone());
                     record.collision_policy = presets.collision_policy;
                     record.priority = presets.priority;
@@ -4558,6 +4856,7 @@ pub fn run() -> Result<()> {
         scheduled_subscription_store,
         scheduled_subscription_engine,
         PlaylistSubscriptionSchedulerState {
+            operation_gate: operation_gate.clone(),
             queue_wake: scheduled_subscription_wake,
             dispatch_gate: update_dispatch_gate.clone(),
             current_download_presets: current_download_presets.clone(),
@@ -4573,7 +4872,10 @@ pub fn run() -> Result<()> {
     let enqueue_presets = current_download_presets.clone();
     let inbox_review_override = Arc::new(Mutex::new(None::<String>));
     let enqueue_review_override = inbox_review_override.clone();
+    let enqueue_folder_preference = separate_playlist_folder.clone();
+    let enqueue_operation_gate = operation_gate.clone();
     window.on_enqueue_requested(move |submitted_url| {
+        let Some(operation) = admit_operation(&enqueue_operation_gate, &queue_events) else { return; };
         if !time_range_is_applied(&enqueue_window, &enqueue_presets) {
             let _ = queue_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
             return;
@@ -4675,6 +4977,7 @@ pub fn run() -> Result<()> {
         };
         let inspection_url = url.clone();
         let mut record = DownloadRecord::queued(Uuid::new_v4().to_string(), url, now());
+        record.separate_playlist_folder = enqueue_folder_preference.load(Ordering::Acquire);
         record.filename_template = match enqueue_filename_template.lock() {
             Ok(template) => template.clone(),
             Err(_) => {
@@ -4776,6 +5079,7 @@ pub fn run() -> Result<()> {
         let shutdown = enqueue_shutdown_started.clone();
         let review_override = enqueue_review_override.clone();
         queue_handle.spawn(async move {
+            let _operation = operation;
             let reviewed = review_override.lock().ok().is_some_and(|mut current| {
                 if current.as_deref() == Some(inspection_url.as_str()) {
                     current.take();
@@ -5000,7 +5304,11 @@ pub fn run() -> Result<()> {
     let preview_handle = batch_handle.clone();
     let preview_events = batch_events.clone();
     let preview_shutdown = batch_shutdown.clone();
+    let batch_preview_gate = operation_gate.clone();
     window.on_batch_preview_requested(move |input| {
+        let Some(operation) = admit_operation(&batch_preview_gate, &preview_events) else {
+            return;
+        };
         let parsed = match parse_batch_urls(&input) {
             Ok(parsed) => parsed,
             Err(message) => {
@@ -5022,6 +5330,7 @@ pub fn run() -> Result<()> {
         let engine = preview_engine.clone();
         let shutdown = preview_shutdown.clone();
         preview_handle.spawn(async move {
+            let _operation = operation;
             let preview = batch_preview::inspect(engine, parsed, shutdown).await;
             let _ = slint::invoke_from_event_loop(move || {
                 if generation_state.load(Ordering::Acquire) != generation {
@@ -5095,7 +5404,10 @@ pub fn run() -> Result<()> {
         }
     });
     let batch_cached_preview = batch_preview_state.clone();
+    let batch_folder_preference = separate_playlist_folder.clone();
+    let batch_operation_gate = operation_gate.clone();
     window.on_enqueue_batch_requested(move |submitted_urls| {
+        let Some(operation) = admit_operation(&batch_operation_gate, &batch_events) else { return; };
         if !time_range_is_applied(&batch_window, &batch_presets) {
             let _ = batch_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
             return;
@@ -5260,7 +5572,9 @@ pub fn run() -> Result<()> {
         let dispatch_gate = batch_dispatch_gate.clone();
         let shutdown = batch_shutdown.clone();
         let cached_preview = batch_cached_preview.clone();
+        let separate_folder = batch_folder_preference.load(Ordering::Acquire);
         batch_handle.spawn(async move {
+            let _operation = operation;
             let _batch_guard = batch_guard;
             let rules = match store.queue_rules_enabled().await {
                 Ok(true) => match store.load_queue_rules().await {
@@ -5355,6 +5669,7 @@ pub fn run() -> Result<()> {
                             now(),
                             &settings,
                         );
+                        record.separate_playlist_folder = separate_folder;
                         record.media_id = (!metadata.id.trim().is_empty()).then_some(metadata.id);
                         match queue_rules::apply(&rules, &mut record, Some(false), estimated_bytes, explicit_destination) {
                             Ok(Some(root)) => {
@@ -5495,6 +5810,7 @@ pub fn run() -> Result<()> {
     });
 
     let playlist_page_loader = PlaylistPageLoader {
+        operation_gate: operation_gate.clone(),
         selection_state: playlist_selection.clone(),
         engine: engine.clone(),
         handle: handle.clone(),
@@ -5618,7 +5934,25 @@ pub fn run() -> Result<()> {
     let selected_dispatch_gate = update_dispatch_gate.clone();
     let selected_filename_template_state = current_filename_template.clone();
     let selected_presets = current_download_presets.clone();
+    let selected_operation_gate = operation_gate.clone();
+    let selected_folder_preference = separate_playlist_folder.clone();
     window.on_enqueue_selected_playlist_entries_requested(move || {
+        let Some(operation) = admit_operation(&selected_operation_gate, &selected_queue_events) else { return; };
+        let Some(window) = selected_queue_window.upgrade() else { return; };
+        let starting_index = if window.get_preserve_playlist_numbering() {
+            None
+        } else {
+            match crate::playlist_numbering::parse_start(&window.get_playlist_starting_index()) {
+                Ok(value) => Some(value),
+                Err(message) => { let _ = selected_queue_events.send(UiEvent::Status(message)); return; }
+            }
+        };
+        let playlist_limit = match window.get_playlist_concurrency_limit().trim().parse::<usize>() {
+            Ok(0) => None,
+            Ok(limit @ 1..=8) => Some(limit),
+            _ => { let _ = selected_queue_events.send(UiEvent::Status("Enter a playlist concurrency limit from 0 to 8.".to_owned())); return; }
+        };
+        drop(window);
         if !time_range_is_applied(&selected_queue_window, &selected_presets) {
             let _ = selected_queue_events.send(UiEvent::Status("Apply or clear the time range before queueing.".to_owned()));
             return;
@@ -5655,6 +5989,12 @@ pub fn run() -> Result<()> {
             })
             .collect::<Vec<_>>();
         selected_entries.sort_by_key(|(_, playlist_index)| *playlist_index);
+        if let Some(start) = starting_index
+            && let Err(message) = crate::playlist_numbering::number_at(start, selected_entries.len().saturating_sub(1))
+        {
+            let _ = selected_queue_events.send(UiEvent::Status(message));
+            return;
+        }
         if selected_entries.is_empty() {
             let _ = selected_queue_events.send(UiEvent::Status(
                 "Select one or more entries with a valid playlist index.".to_owned(),
@@ -5787,7 +6127,9 @@ pub fn run() -> Result<()> {
         let dispatch_gate = selected_dispatch_gate.clone();
         let shutdown = selected_shutdown_started.clone();
         let override_destination = selected_queue_window.upgrade().is_some_and(|window| window.get_override_queue_rule_destination());
+        let separate_folder = selected_folder_preference.load(Ordering::Acquire);
         selected_queue_handle.spawn(async move {
+            let _operation = operation;
             let playlist_url_for_directory = selection.source_url.clone();
             let destination = match tokio::task::spawn_blocking(move || {
                 let root = validate_download_directory(Path::new(&selected_directory))?;
@@ -5821,7 +6163,7 @@ pub fn run() -> Result<()> {
             let playlist_group_id = Uuid::new_v4().to_string();
             let playlist_group_title = selection.title.clone();
             let mut records = Vec::with_capacity(selected_entries.len());
-            for (title, playlist_index) in selected_entries {
+            for (ordinal, (title, playlist_index)) in selected_entries.into_iter().enumerate() {
                 let mut record = DownloadRecord::queued(
                     Uuid::new_v4().to_string(),
                     selection.source_url.clone(),
@@ -5830,7 +6172,13 @@ pub fn run() -> Result<()> {
                 record.title = title;
                 record.source = selection.source.clone();
                 record.playlist_index = Some(playlist_index);
+                record.output_playlist_index = match starting_index {
+                    Some(start) => crate::playlist_numbering::number_at(start, ordinal).ok(),
+                    None => u32::try_from(playlist_index).ok().filter(|index| (1..=999_999).contains(index)),
+                };
+                record.playlist_concurrency_limit = playlist_limit;
                 record.playlist_group_id = Some(playlist_group_id.clone());
+                record.separate_playlist_folder = separate_folder;
                 record.playlist_group_title = Some(playlist_group_title.clone());
                 record.collision_policy = download_presets.collision_policy;
                 record.priority = download_presets.priority;
@@ -5906,7 +6254,11 @@ pub fn run() -> Result<()> {
     let retry_wake = queue_wake.clone();
     let retry_handle = handle.clone();
     let retry_shutdown_started = shutdown_started.clone();
+    let retry_operation_gate = operation_gate.clone();
     window.on_retry_download_requested(move |id| {
+        let Some(operation) = admit_operation(&retry_operation_gate, &retry_events) else {
+            return;
+        };
         if retry_shutdown_started.load(Ordering::Acquire) {
             let _ =
                 retry_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -5917,6 +6269,7 @@ pub fn run() -> Result<()> {
         let events = retry_events.clone();
         let queue_wake = retry_wake.clone();
         retry_handle.spawn(async move {
+            let _operation = operation;
             match store.retry_download(&id, now()).await {
                 Ok(Some(_record)) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -5944,7 +6297,11 @@ pub fn run() -> Result<()> {
     let resume_wake = queue_wake.clone();
     let resume_handle = handle.clone();
     let resume_shutdown_started = shutdown_started.clone();
+    let resume_operation_gate = operation_gate.clone();
     window.on_resume_download_requested(move |id| {
+        let Some(operation) = admit_operation(&resume_operation_gate, &resume_events) else {
+            return;
+        };
         if resume_shutdown_started.load(Ordering::Acquire) {
             let _ =
                 resume_events.send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -5955,6 +6312,7 @@ pub fn run() -> Result<()> {
         let events = resume_events.clone();
         let queue_wake = resume_wake.clone();
         resume_handle.spawn(async move {
+            let _operation = operation;
             match store.resume_download(&id, now()).await {
                 Ok(Some(_record)) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -6432,22 +6790,40 @@ pub fn run() -> Result<()> {
     let after_queue_store = store.clone();
     let after_queue_events = events_tx.clone();
     let after_queue_handle = handle.clone();
+    let after_queue_gate = operation_gate.clone();
+    let after_queue_window = window.as_weak();
     window.on_after_queue_save_requested(
-        move |show_notification, open_destination, exit_application, sound| {
+        move |show_notification, open_destination, exit_application, sound, power| {
+            let Some(operation) = admit_operation(&after_queue_gate, &after_queue_events) else {
+                return;
+            };
             let Some(sound) = after_queue::CompletionSound::from_label(&sound) else {
                 let _ = after_queue_events
                     .send(UiEvent::Status("Invalid completion sound.".to_owned()));
                 return;
             };
+            let Some(power_action) = power_action::PowerAction::from_label(&power) else {
+                let _ =
+                    after_queue_events.send(UiEvent::Status("Invalid power action.".to_owned()));
+                return;
+            };
             let actions = after_queue::AfterQueueActions {
                 show_notification,
                 open_destination,
-                exit_application,
+                exit_application: exit_application
+                    && power_action == power_action::PowerAction::None,
                 sound,
+                power_action,
             };
+            if !actions.exit_application
+                && let Some(window) = after_queue_window.upgrade()
+            {
+                window.set_after_queue_exit(false);
+            }
             let store = after_queue_store.clone();
             let events = after_queue_events.clone();
             after_queue_handle.spawn(async move {
+                let _operation = operation;
                 match store.set_after_queue_actions(actions, now()).await {
                     Ok(()) => {
                         let _ =
@@ -7381,6 +7757,31 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let folder_store = store.clone();
+    let folder_events = events_tx.clone();
+    let folder_handle = handle.clone();
+    let folder_preference = separate_playlist_folder.clone();
+    let folder_write_lock = Arc::new(AsyncMutex::new(()));
+    window.on_separate_playlist_folder_changed(move |enabled| {
+        folder_preference.store(enabled, Ordering::Release);
+        let store = folder_store.clone();
+        let events = folder_events.clone();
+        let preference = folder_preference.clone();
+        let lock = folder_write_lock.clone();
+        folder_handle.spawn(async move {
+            let _guard = lock.lock().await;
+            if preference.load(Ordering::Acquire) != enabled {
+                return;
+            }
+            if let Err(error) = store.set_separate_playlist_folder(enabled, now()).await {
+                error!(%error, "save playlist folder preference");
+                let _ = events.send(UiEvent::Status(format!(
+                    "Could not save playlist folder preference: {error}"
+                )));
+            }
+        });
+    });
+
     let site_organization_store = store.clone();
     let site_organization_events = events_tx.clone();
     let site_organization_handle = handle.clone();
@@ -7766,12 +8167,17 @@ pub fn run() -> Result<()> {
     let pause_events = events_tx.clone();
     let pause_handle = handle.clone();
     let pause_active_jobs = active_jobs.clone();
+    let pause_handle_operation_gate = operation_gate.clone();
     window.on_pause_download_requested(move |id| {
+        let Some(operation) = admit_operation(&pause_handle_operation_gate, &pause_events) else {
+            return;
+        };
         let id = id.to_string();
         let store = pause_store.clone();
         let events = pause_events.clone();
         let active_jobs = pause_active_jobs.clone();
         pause_handle.spawn(async move {
+            let _operation = operation;
             match store.pause_queued_download(&id, now()).await {
                 Ok(true) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -7823,7 +8229,9 @@ pub fn run() -> Result<()> {
     let group_active_jobs = active_jobs.clone();
     let group_handle = handle.clone();
     let group_shutdown_started = shutdown_started.clone();
+    let group_handle_operation_gate = operation_gate.clone();
     window.on_playlist_group_action_requested(move |group_id, action| {
+        let Some(operation) = admit_operation(&group_handle_operation_gate, &group_events) else { return; };
         if group_shutdown_started.load(Ordering::Acquire) {
             let _ = group_events
                 .send(UiEvent::Status("The application is shutting down.".to_owned()));
@@ -7836,6 +8244,7 @@ pub fn run() -> Result<()> {
         let active_jobs = group_active_jobs.clone();
         let queue_wake = group_wake.clone();
         group_handle.spawn(async move {
+            let _operation = operation;
             match action.as_str() {
                 "pause" => match pause_playlist_group(&store, &active_jobs, &group_id).await {
                     Ok((queued, active)) => {
@@ -7916,10 +8325,16 @@ pub fn run() -> Result<()> {
     });
     let diagnostic_export_events = events_tx.clone();
     let diagnostic_export_handle = handle.clone();
+    let diagnostic_export_gate = operation_gate.clone();
     window.on_diagnostics_export_requested(move |report| {
+        let Some(operation) = admit_operation(&diagnostic_export_gate, &diagnostic_export_events)
+        else {
+            return;
+        };
         let events = diagnostic_export_events.clone();
         let report = report.to_string();
         diagnostic_export_handle.spawn(async move {
+            let _operation = operation;
             let result = tokio::task::spawn_blocking(move || -> Result<Option<PathBuf>> {
                 let Some(path) = pick_diagnostics_export_path()? else {
                     return Ok(None);
@@ -8070,7 +8485,9 @@ pub fn run() -> Result<()> {
     let main_pause_events = events_tx.clone();
     let main_pause_handle = handle.clone();
     let main_pause_shutdown = shutdown_started.clone();
+    let main_pause_handle_operation_gate = operation_gate.clone();
     window.on_pause_all_requested(move || {
+        let Some(operation) = admit_operation(&main_pause_handle_operation_gate, &main_pause_events) else { return; };
         if main_pause_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -8078,6 +8495,7 @@ pub fn run() -> Result<()> {
         let active_jobs = main_pause_active_jobs.clone();
         let events = main_pause_events.clone();
         main_pause_handle.spawn(async move {
+            let _operation = operation;
             match pause_all_downloads(&store, &active_jobs, true).await {
                 Ok((pending, active)) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -8098,7 +8516,13 @@ pub fn run() -> Result<()> {
     let main_resume_wake = queue_wake.clone();
     let main_resume_handle = handle.clone();
     let main_resume_shutdown = shutdown_started.clone();
+    let main_resume_handle_operation_gate = operation_gate.clone();
     window.on_resume_all_requested(move || {
+        let Some(operation) =
+            admit_operation(&main_resume_handle_operation_gate, &main_resume_events)
+        else {
+            return;
+        };
         if main_resume_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -8106,6 +8530,7 @@ pub fn run() -> Result<()> {
         let events = main_resume_events.clone();
         let queue_wake = main_resume_wake.clone();
         main_resume_handle.spawn(async move {
+            let _operation = operation;
             match resume_all_downloads(store).await {
                 Ok(count) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -8129,7 +8554,9 @@ pub fn run() -> Result<()> {
     let main_cancel_events = events_tx.clone();
     let main_cancel_handle = handle.clone();
     let main_cancel_shutdown = shutdown_started.clone();
+    let main_cancel_handle_operation_gate = operation_gate.clone();
     window.on_cancel_all_requested(move || {
+        let Some(operation) = admit_operation(&main_cancel_handle_operation_gate, &main_cancel_events) else { return; };
         if main_cancel_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -8137,6 +8564,7 @@ pub fn run() -> Result<()> {
         let active_jobs = main_cancel_active_jobs.clone();
         let events = main_cancel_events.clone();
         main_cancel_handle.spawn(async move {
+            let _operation = operation;
             match cancel_all_downloads(&store, &active_jobs).await {
                 Ok((queued, active)) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -8157,7 +8585,12 @@ pub fn run() -> Result<()> {
     let retry_all_wake = queue_wake.clone();
     let retry_all_handle = handle.clone();
     let retry_all_shutdown = shutdown_started.clone();
+    let retry_all_handle_operation_gate = operation_gate.clone();
     window.on_retry_all_failed_requested(move || {
+        let Some(operation) = admit_operation(&retry_all_handle_operation_gate, &retry_all_events)
+        else {
+            return;
+        };
         if retry_all_shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -8165,6 +8598,7 @@ pub fn run() -> Result<()> {
         let events = retry_all_events.clone();
         let queue_wake = retry_all_wake.clone();
         retry_all_handle.spawn(async move {
+            let _operation = operation;
             match retry_all_failed_downloads(&store).await {
                 Ok(count) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -8192,16 +8626,20 @@ pub fn run() -> Result<()> {
         paths.data_local.clone(),
         handle.clone(),
         events_tx.clone(),
+        operation_gate.clone(),
     );
 
     let export_store = store.clone();
     let export_events = events_tx.clone();
     let export_handle = handle.clone();
+    let export_gate = operation_gate.clone();
     window.on_export_history_requested(move || {
+        let Some(operation) = admit_operation(&export_gate, &export_events) else { return };
         let store = export_store.clone();
         let events = export_events.clone();
         let _ = events.send(UiEvent::Status("Choose a CSV file for download history…".to_owned()));
         export_handle.spawn(async move {
+            let _operation = operation;
             let path = match tokio::task::spawn_blocking(pick_history_export_path).await {
                 Ok(Ok(Some(path))) => path,
                 Ok(Ok(None)) => {
@@ -8297,12 +8735,17 @@ pub fn run() -> Result<()> {
     let cancel_events = events_tx.clone();
     let cancel_handle = handle.clone();
     let cancel_active_jobs = active_jobs.clone();
+    let cancel_handle_operation_gate = operation_gate.clone();
     window.on_cancel_download_requested(move |id| {
+        let Some(operation) = admit_operation(&cancel_handle_operation_gate, &cancel_events) else {
+            return;
+        };
         let id = id.to_string();
         let store = cancel_store.clone();
         let events = cancel_events.clone();
         let active_jobs = cancel_active_jobs.clone();
         cancel_handle.spawn(async move {
+            let _operation = operation;
             match store.cancel_queued_download(&id, now()).await {
                 Ok(true) => {
                     let _ = events.send(UiEvent::Refresh);
@@ -8393,7 +8836,15 @@ pub fn run() -> Result<()> {
     let convert_window = window.as_weak();
     let convert_handle = handle.clone();
     let convert_shutdown = shutdown_started.clone();
+    let convert_gate = operation_gate.clone();
+    let convert_events = events_tx.clone();
     window.on_library_convert_requested(move |id, label| {
+        let Some(operation) = admit_operation(&convert_gate, &convert_events) else {
+            if let Some(window) = convert_window.upgrade() {
+                window.set_convert_busy(false);
+            }
+            return;
+        };
         let id = id.to_string();
         let format = local_convert::Format::from_label(&label);
         if format.is_none() || convert_shutdown.load(Ordering::Acquire) {
@@ -8422,6 +8873,7 @@ pub fn run() -> Result<()> {
         let cancel_state = convert_cancel.clone();
         let shutdown = convert_shutdown.clone();
         convert_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -8517,7 +8969,15 @@ pub fn run() -> Result<()> {
     let trim_window = window.as_weak();
     let trim_handle = handle.clone();
     let trim_shutdown = shutdown_started.clone();
+    let trim_gate = operation_gate.clone();
+    let trim_events = events_tx.clone();
     window.on_library_trim_requested(move |id, start, end| {
+        let Some(operation) = admit_operation(&trim_gate, &trim_events) else {
+            if let Some(window) = trim_window.upgrade() {
+                window.set_trim_busy(false);
+            }
+            return;
+        };
         let id = id.to_string();
         let parse_seconds = |value: &str| value.trim().parse::<f64>().ok();
         let range = parse_seconds(&start)
@@ -8555,6 +9015,7 @@ pub fn run() -> Result<()> {
         let cancel_state = trim_cancel.clone();
         let shutdown = trim_shutdown.clone();
         trim_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -8621,18 +9082,28 @@ pub fn run() -> Result<()> {
         dependencies.clone(),
         handle.clone(),
         events_tx.clone(),
+        operation_gate.clone(),
     );
 
     let verification_store = store.clone();
     let verification_ffprobe = dependencies.ffprobe.clone();
     let verification_window = window.as_weak();
     let verification_handle = handle.clone();
+    let verification_gate = operation_gate.clone();
+    let verification_events = events_tx.clone();
     window.on_library_verify_requested(move |id| {
+        let Some(operation) = admit_operation(&verification_gate, &verification_events) else {
+            if let Some(window) = verification_window.upgrade() {
+                window.set_verification_busy(false);
+            }
+            return;
+        };
         let id = id.to_string();
         let store = verification_store.clone();
         let ffprobe = verification_ffprobe.clone();
         let weak_window = verification_window.clone();
         verification_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -8674,7 +9145,14 @@ pub fn run() -> Result<()> {
     let preview_events = events_tx.clone();
     let preview_handle = handle.clone();
     let preview_ffmpeg = dependencies.ffmpeg.clone();
+    let preview_gate = operation_gate.clone();
     window.on_transcript_preview_requested(move |id, timestamp| {
+        let Some(operation) = admit_operation(&preview_gate, &preview_events) else {
+            if let Some(window) = preview_window.upgrade() {
+                window.set_transcript_busy(false);
+            }
+            return;
+        };
         let id = id.to_string();
         let timestamp = timestamp.to_string();
         let store = preview_store.clone();
@@ -8686,6 +9164,7 @@ pub fn run() -> Result<()> {
             window.set_transcript_busy(true);
         }
         preview_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -8723,11 +9202,19 @@ pub fn run() -> Result<()> {
     let transcript_window = window.as_weak();
     let transcript_handle = handle.clone();
     let transcript_events = events_tx.clone();
+    let transcript_gate = operation_gate.clone();
     let show_transcript = move |id: String, query: String| {
+        let Some(operation) = admit_operation(&transcript_gate, &transcript_events) else {
+            if let Some(window) = transcript_window.upgrade() {
+                window.set_transcript_busy(false);
+            }
+            return;
+        };
         let store = transcript_store.clone();
         let weak_window = transcript_window.clone();
         let events = transcript_events.clone();
         transcript_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -8780,7 +9267,15 @@ pub fn run() -> Result<()> {
     let export_transcript_window = window.as_weak();
     let export_transcript_events = events_tx.clone();
     let export_transcript_handle = handle.clone();
+    let export_transcript_gate = operation_gate.clone();
     window.on_transcript_export_requested(move |id, timestamps| {
+        let Some(operation) = admit_operation(&export_transcript_gate, &export_transcript_events)
+        else {
+            if let Some(window) = export_transcript_window.upgrade() {
+                window.set_transcript_busy(false);
+            }
+            return;
+        };
         let id = id.to_string();
         let store = export_transcript_store.clone();
         let weak_window = export_transcript_window.clone();
@@ -8789,6 +9284,7 @@ pub fn run() -> Result<()> {
             window.set_transcript_busy(true);
         }
         export_transcript_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let record = store
                     .list_downloads()
@@ -9032,6 +9528,7 @@ pub fn run() -> Result<()> {
         &window,
         &tray,
         tray::TrayContext {
+            operation_gate: operation_gate.clone(),
             store: store.clone(),
             handle: handle.clone(),
             events: events_tx.clone(),
@@ -9098,6 +9595,7 @@ pub fn run() -> Result<()> {
 
 #[cfg(windows)]
 struct CookieAuthContext<'a> {
+    operation_gate: operation_gate::OperationGate,
     main_window: &'a MainWindow,
     login_window: &'a CookieLoginWindow,
     cookie_store: CookieStore,
@@ -9335,6 +9833,7 @@ async fn recover_pending(store: &Store) -> Result<Vec<DownloadRecord>> {
 }
 
 struct DispatcherLifecycle {
+    operation_gate: operation_gate::OperationGate,
     handle: tokio::runtime::Handle,
     window: slint::Weak<MainWindow>,
     subscription_check_active: Arc<AtomicBool>,
@@ -9350,7 +9849,8 @@ async fn run_queue_dispatcher(
     update_dispatch_gate: Arc<AsyncMutex<()>>,
     lifecycle: DispatcherLifecycle,
 ) {
-    let DispatcherLifecycle { handle, window, subscription_check_active, shutdown } = lifecycle;
+    let DispatcherLifecycle { operation_gate, handle, window, subscription_check_active, shutdown } =
+        lifecycle;
     let ShutdownState { started: shutdown_started, committed: shutdown_committed } = shutdown;
     let mut workers = JoinSet::new();
     let mut batch_success_destination: Option<PathBuf> = None;
@@ -9828,6 +10328,11 @@ async fn run_queue_dispatcher(
             if shutdown_started.load(Ordering::Acquire) {
                 break;
             }
+            let Ok(operation) = operation_gate.try_admit() else {
+                // Retry without claiming a job while admission is frozen.
+                retry_after_error = true;
+                break;
+            };
             let (signal_sender, signal_receiver) = watch::channel(JobSignal::Continue);
             let signal_sender = Arc::new(signal_sender);
             match active_jobs.lock() {
@@ -9886,6 +10391,7 @@ async fn run_queue_dispatcher(
                 active_host_counts.clone(),
             );
             workers.spawn(async move {
+                let _operation = operation;
                 let completed = run_download_job(
                     active,
                     job_store,
@@ -9963,7 +10469,10 @@ async fn run_queue_dispatcher(
                                         Err(error) => error!(%error, "join after-queue actions"),
                                     }
 
-                                    if actions.exit_application {
+                                    if actions.power_action != power_action::PowerAction::None {
+                                        let _ =
+                                            events.send(UiEvent::PowerPrompt(actions.power_action));
+                                    } else if actions.exit_application {
                                         let _guard = update_dispatch_gate.lock().await;
                                         let records = store.list_downloads().await;
                                         let active_count =
@@ -10555,6 +11064,8 @@ async fn run_download_job(
                     .with_concurrent_fragments(concurrent_fragments)
                     .with_download_speed_limit(speed_limit)
                     .with_filename_template(active.filename_template.clone())
+                    .with_separate_playlist_folder(active.separate_playlist_folder)
+                    .with_output_playlist_index(active.output_playlist_index)
                     .with_collision_policy(active.collision_policy, &active.id)
                     .with_video_output_preferences(active.video_codec, active.video_container)
                     .with_time_range(active.range_start_seconds, active.range_end_seconds)
@@ -11891,6 +12402,8 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     );
     next.priority = completed.priority;
     next.playlist_index = completed.playlist_index;
+    next.output_playlist_index = completed.output_playlist_index;
+    next.playlist_concurrency_limit = completed.playlist_concurrency_limit;
     next.playlist_group_id = completed.playlist_group_id.clone();
     next.playlist_group_title = completed.playlist_group_title.clone();
     next.download_mode = completed.download_mode;
@@ -11905,6 +12418,7 @@ fn next_recurring_download(completed: &DownloadRecord) -> Result<Option<Download
     next.download_speed_limit_bytes_per_second = completed.download_speed_limit_bytes_per_second;
     next.queue_rule_host_limit = completed.queue_rule_host_limit;
     next.filename_template = completed.filename_template.clone();
+    next.separate_playlist_folder = completed.separate_playlist_folder;
     next.collision_policy = completed.collision_policy;
     next.video_codec = completed.video_codec;
     next.video_container = completed.video_container;

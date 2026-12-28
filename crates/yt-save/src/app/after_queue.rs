@@ -1,6 +1,7 @@
-//! Opt-in actions after a queue drains. No system power actions are supported.
+//! Opt-in actions after a queue drains.
 use std::path::Path;
 
+use super::power_action::PowerAction;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +68,9 @@ pub struct AfterQueueActions {
     #[serde(default)]
     pub exit_application: bool,
     pub sound: CompletionSound,
+    /// System actions require confirmation for each occurrence.
+    #[serde(default)]
+    pub power_action: PowerAction,
 }
 
 /// Decide whether an exit request is safe to honor. The caller must obtain a

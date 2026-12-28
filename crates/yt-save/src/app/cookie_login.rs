@@ -10,6 +10,7 @@ use super::{CookieAuthContext, UiEvent};
 #[cfg(windows)]
 pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let CookieAuthContext {
+        operation_gate,
         main_window,
         login_window,
         cookie_store,
@@ -26,6 +27,7 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     });
 
     let webview_slot = Rc::new(RefCell::new(None::<wry::WebView>));
+    let login_operation = Rc::new(RefCell::new(None::<super::operation_gate::OperationGuard>));
     let login_url_slot = Rc::new(RefCell::new(None::<String>));
 
     let state_store = cookie_store.clone();
@@ -77,7 +79,11 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let clear_handle = handle.clone();
     let clear_events = events.clone();
     let clear_generation = generation.clone();
+    let clear_gate = operation_gate.clone();
     main_window.on_cookie_clear_requested(move |requested_url| {
+        let Some(operation_guard) = super::admit_operation(&clear_gate, &clear_events) else {
+            return;
+        };
         let url = requested_url.to_string();
         let request_generation = clear_generation.fetch_add(1, Ordering::AcqRel) + 1;
         if validate_cookie_sign_in_url(&url).is_err() {
@@ -96,7 +102,10 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
         let store = clear_store.clone();
         let events = clear_events.clone();
         let reported_url = url.clone();
-        let operation = clear_handle.spawn_blocking(move || store.clear_for_url(&url));
+        let operation = clear_handle.spawn_blocking(move || {
+            let _operation = operation_guard;
+            store.clear_for_url(&url)
+        });
         clear_handle.spawn(async move {
             let outcome = operation.await;
             let (has_saved, message) = match outcome {
@@ -123,6 +132,9 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let sign_in_url = login_url_slot.clone();
     let sign_in_session = login_session.clone();
     let sign_in_shutdown = shutdown_started.clone();
+    let sign_in_gate = operation_gate;
+    let sign_in_events = events.clone();
+    let sign_in_operation = login_operation.clone();
     main_window.on_cookie_sign_in_requested(move |submitted_url| {
         if sign_in_shutdown.load(Ordering::Acquire) {
             if let Some(window) = sign_in_main.upgrade() {
@@ -149,6 +161,8 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
             }
             return;
         }
+        let Some(operation) = super::admit_operation(&sign_in_gate, &sign_in_events) else { return; };
+        *sign_in_operation.borrow_mut() = Some(operation);
         sign_in_session.fetch_add(1, Ordering::AcqRel);
 
         discard_cookie_webview(&sign_in_webview);
@@ -225,6 +239,7 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let save_events = events.clone();
     let save_generation = generation.clone();
     let save_session = login_session.clone();
+    let save_operation = login_operation.clone();
     login_window.on_save_requested(move || {
         let Some(target_url) = save_url.borrow().clone() else {
             if let Some(login) = save_login.upgrade() {
@@ -293,7 +308,9 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
         let request_login_session = save_session.load(Ordering::Acquire);
         let store = save_store.clone();
         let target_for_save = target_url.clone();
+        let guard = save_operation.borrow_mut().take();
         let operation = save_handle.spawn_blocking(move || {
+            let _operation = guard;
             store.save_for_url(&target_for_save, &cookie_records)
         });
         let events = save_events.clone();
@@ -319,7 +336,9 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let cancel_url = login_url_slot.clone();
     let cancel_login = login_window.as_weak();
     let cancel_session = login_session.clone();
+    let cancel_operation = login_operation.clone();
     login_window.on_cancel_requested(move || {
+        cancel_operation.borrow_mut().take();
         cancel_session.fetch_add(1, Ordering::AcqRel);
         discard_cookie_webview(&cancel_webview);
         *cancel_url.borrow_mut() = None;
@@ -363,10 +382,12 @@ pub(super) fn configure_cookie_auth(context: CookieAuthContext<'_>) {
     let close_url = login_url_slot.clone();
     let close_login = login_window.as_weak();
     let close_session = login_session.clone();
+    let close_operation = login_operation.clone();
     login_window.window().on_close_requested(move || {
         if close_login.upgrade().is_some_and(|login| login.get_saving()) {
             return CloseRequestResponse::KeepWindowShown;
         }
+        close_operation.borrow_mut().take();
         close_session.fetch_add(1, Ordering::AcqRel);
         discard_cookie_webview(&close_webview);
         *close_url.borrow_mut() = None;

@@ -16,6 +16,7 @@ pub(super) fn wire(
     configuration_directory: PathBuf,
     handle: Handle,
     events: UnboundedSender<UiEvent>,
+    gate: super::operation_gate::OperationGate,
 ) {
     wire_portable_configuration(
         window,
@@ -23,10 +24,12 @@ pub(super) fn wire(
         configuration_directory,
         handle.clone(),
         events.clone(),
+        gate.clone(),
     );
     let window_weak = window.as_weak();
     let export_handle = handle.clone();
     let export_events = events.clone();
+    let export_gate = gate.clone();
     window.on_export_database_backup_requested(move || {
         let Some(window) = window_weak.upgrade() else {
             return;
@@ -34,6 +37,7 @@ pub(super) fn wire(
         if window.get_database_backup_in_progress() {
             return;
         }
+        let Some(operation) = super::admit_operation(&export_gate, &export_events) else { return };
         window.set_database_backup_in_progress(true);
         let owner_hwnd = window_owner_hwnd(&window);
 
@@ -43,6 +47,7 @@ pub(super) fn wire(
         let _ = events
             .send(UiEvent::Status("Choose where to save the SQLite database backup…".to_owned()));
         export_handle.spawn(async move {
+            let _operation = operation;
             let result = export_database_backup(store, owner_hwnd).await;
             match result {
                 Ok(Some(path)) => {
@@ -69,6 +74,7 @@ pub(super) fn wire(
     let restore_handle = handle.clone();
     let restore_events = events.clone();
     let stage_directory = restore_directory.clone();
+    let restore_gate = gate.clone();
     window.on_stage_database_restore_requested(move || {
         let Some(window) = window_weak.upgrade() else {
             return;
@@ -76,6 +82,7 @@ pub(super) fn wire(
         if window.get_database_backup_in_progress() {
             return;
         }
+        let Some(operation) = super::admit_operation(&restore_gate, &restore_events) else { return };
         window.set_database_backup_in_progress(true);
         let owner_hwnd = window_owner_hwnd(&window);
         let restore_directory = stage_directory.clone();
@@ -85,6 +92,7 @@ pub(super) fn wire(
             "Choose a Yt Save SQLite backup to stage for the next restart…".to_owned(),
         ));
         restore_handle.spawn(async move {
+            let _operation = operation;
             let result = stage_database_restore(restore_directory, owner_hwnd).await;
             let pending_update = if matches!(&result, Ok(Some(_))) { Some(true) } else { None };
             match result {
@@ -111,6 +119,7 @@ pub(super) fn wire(
     let window_weak = window.as_weak();
     let cancel_handle = handle.clone();
     let cancel_events = events.clone();
+    let cancel_gate = gate;
     window.on_cancel_pending_database_restore_requested(move || {
         let Some(window) = window_weak.upgrade() else {
             return;
@@ -118,11 +127,13 @@ pub(super) fn wire(
         if window.get_database_backup_in_progress() {
             return;
         }
+        let Some(operation) = super::admit_operation(&cancel_gate, &cancel_events) else { return };
         window.set_database_backup_in_progress(true);
         let restore_directory = restore_directory.clone();
         let events = cancel_events.clone();
         let window_weak = window_weak.clone();
         cancel_handle.spawn(async move {
+            let _operation = operation;
             let result = Store::cancel_pending_restore(restore_directory).await;
             let pending_update = if result.is_ok() { Some(false) } else { None };
             match result {
@@ -154,6 +165,7 @@ fn wire_portable_configuration(
     configuration_directory: PathBuf,
     handle: Handle,
     events: UnboundedSender<UiEvent>,
+    gate: super::operation_gate::OperationGate,
 ) {
     window.set_configuration_import_pending(
         configuration_directory.join("pending-configuration.json").is_file(),
@@ -161,6 +173,7 @@ fn wire_portable_configuration(
     let cancel_directory = configuration_directory.clone();
     let cancel_window = window.as_weak();
     let cancel_events = events.clone();
+    let cancel_gate = gate.clone();
     window.on_cancel_configuration_import_requested(move || {
         let Some(window) = cancel_window.upgrade() else {
             return;
@@ -168,6 +181,7 @@ fn wire_portable_configuration(
         if window.get_database_backup_in_progress() {
             return;
         }
+        let Some(_operation) = super::admit_operation(&cancel_gate, &cancel_events) else { return };
         let pending = cancel_directory.join("pending-configuration.json");
         match std::fs::remove_file(&pending) {
             Ok(()) => {
@@ -188,6 +202,7 @@ fn wire_portable_configuration(
     let export_handle = handle.clone();
     let export_events = events.clone();
     let export_weak = weak.clone();
+    let export_gate = gate.clone();
     window.on_export_configuration_requested(move || {
         let Some(window) = export_weak.upgrade() else {
             return;
@@ -195,12 +210,14 @@ fn wire_portable_configuration(
         if window.get_database_backup_in_progress() {
             return;
         }
+        let Some(operation) = super::admit_operation(&export_gate, &export_events) else { return };
         window.set_database_backup_in_progress(true);
         let owner = window_owner_hwnd(&window);
         let store = export_store.clone();
         let events = export_events.clone();
         let weak = export_weak.clone();
         export_handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let path =
                     tokio::task::spawn_blocking(move || pick_configuration_file(owner, true))
@@ -243,12 +260,14 @@ fn wire_portable_configuration(
         if window.get_database_backup_in_progress() || !window.get_confirm_configuration_import() {
             return;
         }
+        let Some(operation) = super::admit_operation(&gate, &events) else { return };
         window.set_database_backup_in_progress(true);
         let owner = window_owner_hwnd(&window);
         let configuration_directory = configuration_directory.clone();
         let events = events.clone();
         let weak = weak.clone();
         handle.spawn(async move {
+            let _operation = operation;
             let result = async {
                 let path =
                     tokio::task::spawn_blocking(move || pick_configuration_file(owner, false))

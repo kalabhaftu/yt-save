@@ -25,7 +25,7 @@ use crate::{
         MediaMetadata, SubtitleFormat, VideoCodecPreference, VideoContainer, VideoQuality,
         VideoQualityPlan, download_speed_limit_argument, is_safe_format_id,
         normalize_download_speed_limit, normalize_subtitle_languages, time_range_seconds,
-        validate_time_range, yt_dlp_output_template,
+        validate_time_range, yt_dlp_output_template, yt_dlp_output_template_with_number,
     },
     smart_retry::{self, FailureKind},
 };
@@ -108,6 +108,8 @@ pub(crate) struct DownloadOptions {
     output_directory: Option<PathBuf>,
     selected_format_id: Option<String>,
     filename_template: String,
+    separate_playlist_folder: bool,
+    output_playlist_index: Option<u32>,
     collision_policy: FileCollisionPolicy,
     collision_job_id: String,
     video_codec: VideoCodecPreference,
@@ -137,6 +139,8 @@ impl Default for DownloadOptions {
             output_directory: None,
             selected_format_id: None,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            separate_playlist_folder: true,
+            output_playlist_index: None,
             collision_policy: FileCollisionPolicy::default(),
             collision_job_id: String::new(),
             video_codec: VideoCodecPreference::default(),
@@ -172,6 +176,8 @@ impl DownloadOptions {
             output_directory: None,
             selected_format_id: None,
             filename_template: DEFAULT_FILENAME_TEMPLATE.to_owned(),
+            separate_playlist_folder: true,
+            output_playlist_index: None,
             collision_policy: FileCollisionPolicy::default(),
             collision_job_id: String::new(),
             video_codec: VideoCodecPreference::default(),
@@ -181,6 +187,16 @@ impl DownloadOptions {
 
     pub(crate) fn with_filename_template(mut self, filename_template: String) -> Self {
         self.filename_template = filename_template;
+        self
+    }
+
+    pub(crate) fn with_separate_playlist_folder(mut self, enabled: bool) -> Self {
+        self.separate_playlist_folder = enabled;
+        self
+    }
+
+    pub(crate) fn with_output_playlist_index(mut self, index: Option<u32>) -> Self {
+        self.output_playlist_index = index;
         self
     }
 
@@ -1134,7 +1150,16 @@ impl DownloadEngine {
             }
         }
         let mut output_template =
-            yt_dlp_output_template(&options.filename_template).map_err(anyhow::Error::msg)?;
+            if options.separate_playlist_folder && options.output_playlist_index.is_none() {
+                yt_dlp_output_template(&options.filename_template)
+            } else {
+                yt_dlp_output_template_with_number(
+                    &options.filename_template,
+                    options.separate_playlist_folder,
+                    options.output_playlist_index,
+                )
+            }
+            .map_err(anyhow::Error::msg)?;
         if has_range {
             let start = time_range_seconds(options.range_start_seconds.unwrap_or(0.0));
             let end = options

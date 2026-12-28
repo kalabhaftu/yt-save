@@ -29,6 +29,7 @@ mod local_metadata;
 mod model;
 mod network_policy;
 mod persistence;
+mod playlist_numbering;
 mod postprocess;
 mod processing_history;
 mod queue_rules;

@@ -7,11 +7,13 @@ pub struct QueueWindow {
     enabled: bool,
     start_minute: u16,
     end_minute: u16,
+    #[serde(default)]
+    pause_active: bool,
 }
 
 impl Default for QueueWindow {
     fn default() -> Self {
-        Self { enabled: false, start_minute: 22 * 60, end_minute: 7 * 60 }
+        Self { enabled: false, start_minute: 22 * 60, end_minute: 7 * 60, pause_active: false }
     }
 }
 
@@ -22,7 +24,16 @@ impl QueueWindow {
         if start_minute == end_minute {
             return Err("Start and end times must differ.".to_owned());
         }
-        Ok(Self { enabled, start_minute, end_minute })
+        Ok(Self { enabled, start_minute, end_minute, pause_active: false })
+    }
+
+    pub fn with_pause_active(mut self, pause_active: bool) -> Self {
+        self.pause_active = pause_active;
+        self
+    }
+
+    pub fn pause_active(self) -> bool {
+        self.enabled && self.pause_active
     }
 
     pub fn is_valid(self) -> bool {
@@ -102,5 +113,18 @@ mod tests {
             assert!(QueueWindow::from_inputs(true, value, "07:00").is_err());
         }
         assert!(QueueWindow::from_inputs(true, "07:00", "07:00").is_err());
+    }
+
+    #[test]
+    fn active_pause_is_opt_in_and_requires_enabled_window() {
+        let window = QueueWindow::from_inputs(true, "22:00", "07:00").unwrap();
+        assert!(!window.pause_active());
+        assert!(window.with_pause_active(true).pause_active());
+        let disabled = QueueWindow::from_inputs(false, "22:00", "07:00").unwrap();
+        assert!(!disabled.with_pause_active(true).pause_active());
+        let legacy: QueueWindow =
+            serde_json::from_str(r#"{"enabled":true,"start_minute":1320,"end_minute":420}"#)
+                .unwrap();
+        assert!(!legacy.pause_active());
     }
 }

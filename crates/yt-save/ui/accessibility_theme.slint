@@ -1,0 +1,15 @@
+// Application colors and motion preferences shared by the desktop views.
+export global AccessibilityTheme {
+    in-out property <bool> high-contrast: false;
+    in-out property <bool> reduced-motion: false;
+
+    public pure function foreground(base: color) -> color {
+        return high-contrast ? #ffffff : base;
+    }
+    public pure function surface(base: color) -> color {
+        return high-contrast ? (base.blue > 120 && base.blue > base.red + 20 ? #24476c : #000000) : base;
+    }
+    public pure function outline(base: color) -> color {
+        return high-contrast ? #ffffff : base;
+    }
+}

@@ -1203,8 +1203,20 @@ fn run_helper_windows(args: HelperArgs) -> Result<i32> {
                 command
             }
         };
-        let status =
-            command.stdin(Stdio::null()).status().context("run interactive Yt Save installer")?;
+        let status = command.stdin(Stdio::null()).status();
+        let outcome = match &status {
+            Ok(status) => crate::update_receipt::InstallerResult::Exited {
+                code: status.code(),
+                msi: matches!(args.kind, InstallerKind::Msi),
+            },
+            Err(_) => crate::update_receipt::InstallerResult::CouldNotStart,
+        };
+        if let Err(error) =
+            crate::update_receipt::record_result(&cache_dir, &args.expected_version, outcome)
+        {
+            tracing::warn!(%error, "record installer result");
+        }
+        let status = status.context("run interactive Yt Save installer")?;
         Ok(status.code().unwrap_or(1))
     });
     let relaunch = relaunch_installed_app(&args.app_path);

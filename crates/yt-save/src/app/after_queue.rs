@@ -63,7 +63,26 @@ impl CompletionSound {
 pub struct AfterQueueActions {
     pub show_notification: bool,
     pub open_destination: bool,
+    /// Explicit opt-in. The dispatcher must recheck all outstanding work before exiting.
+    #[serde(default)]
+    pub exit_application: bool,
     pub sound: CompletionSound,
+}
+
+/// Decide whether an exit request is safe to honor. The caller must obtain a
+/// fresh queue/worker state immediately before entering normal shutdown.
+pub(super) fn may_exit(
+    actions: AfterQueueActions,
+    completed_successfully: bool,
+    outstanding_jobs: usize,
+    active_workers: usize,
+    shutdown_started: bool,
+) -> bool {
+    actions.exit_application
+        && completed_successfully
+        && outstanding_jobs == 0
+        && active_workers == 0
+        && !shutdown_started
 }
 
 /// Call only on a transition from outstanding work to an empty queue.
@@ -106,6 +125,17 @@ mod tests {
         assert!(CompletionSound::from_label("unknown").is_none());
         assert_eq!(AfterQueueActions::default().sound, CompletionSound::None);
         assert!(execute(AfterQueueActions::default(), None).is_empty());
+    }
+
+    #[test]
+    fn exit_requires_explicit_opt_in_and_no_remaining_work() {
+        let actions = AfterQueueActions { exit_application: true, ..Default::default() };
+        assert!(!may_exit(AfterQueueActions::default(), true, 0, 0, false));
+        assert!(may_exit(actions, true, 0, 0, false));
+        assert!(!may_exit(actions, false, 0, 0, false));
+        assert!(!may_exit(actions, true, 1, 0, false));
+        assert!(!may_exit(actions, true, 0, 1, false));
+        assert!(!may_exit(actions, true, 0, 0, true));
     }
 
     #[test]

@@ -67,6 +67,21 @@ Name: "{autodesktop}\{#ProductName}"; Filename: "{app}\{#ExecutableName}"; Worki
 Filename: "{app}\{#ExecutableName}"; Description: "Launch {#ProductName}"; Flags: postinstall nowait skipifsilent
 
 [Code]
+// Remove only the exact startup command owned by this installation.
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Existing, Expected: String;
+begin
+  if CurUninstallStep <> usUninstall then Exit;
+  Expected := '"' + ExpandConstant('{app}\{#ExecutableName}') + '" --windows-startup';
+  if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#BundleIdentifier}', Existing) and
+     (CompareText(Existing, Expected) = 0) then
+  begin
+    if not RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#BundleIdentifier}') then
+      Log('Could not remove the matching per-user startup entry.');
+  end;
+end;
+
 function ReadInstallerMarker(RootKey: Integer; ValueName: String; var Found: Boolean): Boolean;
 var
   MarkerValue: Cardinal;

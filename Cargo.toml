@@ -7,7 +7,6 @@ version = "0.1.14"
 edition = "2024"
 rust-version = "1.92"
 license = "GPL-3.0-or-later"
-authors = ["Yt Save contributors"]
 
 [workspace.dependencies]
 anyhow = "1.0"

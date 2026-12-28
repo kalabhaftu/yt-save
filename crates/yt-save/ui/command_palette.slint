@@ -1,3 +1,4 @@
+import { AccessibilityTheme } from "accessibility_theme.slint";
 import { LineEdit, ScrollView } from "std-widgets.slint";
 
 export struct PaletteCommand {
@@ -50,15 +51,15 @@ export component CommandPalette inherits Rectangle {
             return reject;
         }
         Rectangle {
-            background: #171b28;
-            border-color: #41465f;
+            background: AccessibilityTheme.surface(#171b28);
+            border-color: AccessibilityTheme.outline(#41465f);
             border-width: 1px;
             border-radius: 14px;
             TouchArea { }
             VerticalLayout {
                 padding: 18px;
                 spacing: 10px;
-                Text { text: "Command palette"; color: #f2f3f8; font-size: 20px; font-weight: 600; }
+                Text { text: "Command palette"; color: AccessibilityTheme.foreground(#f2f3f8); font-size: 20px; font-weight: 600; }
                 search := LineEdit {
                     text <=> root.query;
                     placeholder-text: "Search commands";
@@ -69,7 +70,7 @@ export component CommandPalette inherits Rectangle {
                 }
                 Text {
                     text: root.commands.length == 0 ? "No matching commands" : "Use Up / Down and Enter to select. Esc closes.";
-                    color: #aab2c8;
+                    color: AccessibilityTheme.foreground(#aab2c8);
                     font-size: 12px;
                 }
                 ScrollView {
@@ -79,14 +80,14 @@ export component CommandPalette inherits Rectangle {
                         for command[index] in root.commands : Rectangle {
                             height: 46px;
                             border-radius: 8px;
-                            background: index == root.selected ? #302b52 : #202435;
+                            background: index == root.selected ? AccessibilityTheme.surface(#302b52) : AccessibilityTheme.surface(#202435);
                             accessible-role: button;
                             accessible-label: command.title;
                             accessible-action-default => { root.command-selected(command.id); }
                             VerticalLayout {
                                 padding-left: 10px;
-                                Text { text: command.title; color: #f2f3f8; font-weight: 600; }
-                                Text { text: command.description; color: #aab2c8; font-size: 11px; }
+                                Text { text: command.title; color: AccessibilityTheme.foreground(#f2f3f8); font-weight: 600; }
+                                Text { text: command.description; color: AccessibilityTheme.foreground(#aab2c8); font-size: 11px; }
                             }
                             TouchArea {
                                 clicked => { root.command-selected(command.id); }

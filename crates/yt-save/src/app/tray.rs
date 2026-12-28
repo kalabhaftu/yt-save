@@ -282,19 +282,19 @@ pub(super) fn cancel_staged_update_helper(
     Ok(())
 }
 
-struct QuitContext {
-    handle: tokio::runtime::Handle,
-    store: Store,
-    active_jobs: ActiveJobs,
-    subscription_check_active: Arc<AtomicBool>,
-    queue_wake: Arc<Notify>,
-    events: mpsc::UnboundedSender<UiEvent>,
-    window: slint::Weak<MainWindow>,
-    dispatch_gate: Arc<AsyncMutex<()>>,
-    shutdown: ShutdownState,
+pub(super) struct QuitContext {
+    pub(super) handle: tokio::runtime::Handle,
+    pub(super) store: Store,
+    pub(super) active_jobs: ActiveJobs,
+    pub(super) subscription_check_active: Arc<AtomicBool>,
+    pub(super) queue_wake: Arc<Notify>,
+    pub(super) events: mpsc::UnboundedSender<UiEvent>,
+    pub(super) window: slint::Weak<MainWindow>,
+    pub(super) dispatch_gate: Arc<AsyncMutex<()>>,
+    pub(super) shutdown: ShutdownState,
 }
 
-fn begin_orderly_quit(context: QuitContext) {
+pub(super) fn begin_orderly_quit(context: QuitContext) {
     let QuitContext {
         handle,
         store,
@@ -312,11 +312,16 @@ fn begin_orderly_quit(context: QuitContext) {
         return;
     }
     queue_wake.notify_one();
-    if let Some(window) = window.upgrade() {
-        window.set_status_message(
-            "Pausing queue work and waiting for playlist checks before quitting. Partial files are being preserved."
-                .into(),
-        );
+    let status_window = window.clone();
+    if let Err(error) = slint::invoke_from_event_loop(move || {
+        if let Some(window) = status_window.upgrade() {
+            window.set_status_message(
+                "Pausing queue work and waiting for playlist checks before quitting. Partial files are being preserved."
+                    .into(),
+            );
+        }
+    }) {
+        warn!(%error, "show orderly shutdown status");
     }
 
     handle.spawn(async move {

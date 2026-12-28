@@ -1,6 +1,9 @@
 //! Session management for the desktop panel.
 use super::*;
-use crate::{SessionJobRow, SessionRow, persistence::DownloadSessionSettings};
+use crate::{
+    SessionJobRow, SessionRow,
+    persistence::{DownloadSessionSettings, SessionAnnotation},
+};
 
 async fn refresh(
     store: &Store,
@@ -10,9 +13,12 @@ async fn refresh(
 ) {
     let result = async {
         let sessions = store.list_download_sessions().await?;
+        let annotations = store.list_session_annotations().await?;
         let id =
             selected.lock().map_err(|_| anyhow::anyhow!("session selection unavailable"))?.clone();
         let id = id.filter(|id| sessions.iter().any(|session| &session.id == id));
+        let selected_annotation =
+            id.as_ref().and_then(|id| annotations.get(id)).cloned().unwrap_or_default();
         let ids = match id.as_ref() {
             Some(id) => store.list_session_download_ids(id.clone()).await?,
             None => Vec::new(),
@@ -29,9 +35,12 @@ async fn refresh(
             .into_iter()
             .map(|session| {
                 let s = session.stats;
+                let annotation = annotations.get(&session.id).cloned().unwrap_or_default();
                 SessionRow {
                     id: session.id.into(),
                     label: session.name.into(),
+                    notes: annotation.notes.into(),
+                    tags: annotation.tags.into(),
                     summary: format!(
                         "{} total · {} queued · {} active · {} complete · {} failed · {} other",
                         s.total, s.queued, s.active, s.completed, s.failed, s.other
@@ -40,11 +49,11 @@ async fn refresh(
                 }
             })
             .collect::<Vec<_>>();
-        Ok::<_, anyhow::Error>((id, rows, jobs))
+        Ok::<_, anyhow::Error>((id, rows, jobs, selected_annotation))
     }
     .await;
     match result {
-        Ok((id, rows, jobs)) => {
+        Ok((id, rows, jobs, annotation)) => {
             let weak = window.clone();
             let selection = selected.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -52,7 +61,13 @@ async fn refresh(
                     return;
                 }
                 if let Some(window) = weak.upgrade() {
-                    window.set_session_selected_id(id.unwrap_or_default().into());
+                    let new_id = id.unwrap_or_default();
+                    // Routine queue/session refreshes must preserve edits in progress.
+                    if window.get_session_selected_id().as_str() != new_id {
+                        window.set_session_annotation_notes(annotation.notes.into());
+                        window.set_session_annotation_tags(annotation.tags.into());
+                        window.set_session_selected_id(new_id.into());
+                    }
                     window.set_session_rows(ModelRc::new(VecModel::from(rows)));
                     window.set_session_job_rows(ModelRc::new(VecModel::from(jobs)));
                 }
@@ -198,6 +213,53 @@ pub(super) fn install(
         let events = select_events.clone();
         select_handle.spawn(async move {
             refresh(&store, &weak, &selected, &events).await;
+        });
+    });
+
+    let annotation_store = store.clone();
+    let annotation_selected = selected.clone();
+    let annotation_weak = weak.clone();
+    let annotation_handle = handle.clone();
+    let annotation_events = events.clone();
+    window.on_session_annotation_save_requested(move |id, notes, tags| {
+        let store = annotation_store.clone();
+        let selected = annotation_selected.clone();
+        let weak = annotation_weak.clone();
+        let events = annotation_events.clone();
+        let annotation = SessionAnnotation {
+            session_id: id.to_string(),
+            notes: notes.to_string(),
+            tags: tags.to_string(),
+            updated_at: now(),
+        };
+        let submitted = annotation.clone();
+        annotation_handle.spawn(async move {
+            match store.set_session_annotation(annotation).await {
+                Ok(true) => {
+                    if let Ok(Some(saved)) =
+                        store.session_annotation(submitted.session_id.clone()).await
+                    {
+                        let ui_weak = weak.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(window) = ui_weak.upgrade()
+                                && window.get_session_selected_id().as_str() == submitted.session_id
+                                && window.get_session_annotation_notes().as_str() == submitted.notes
+                                && window.get_session_annotation_tags().as_str() == submitted.tags
+                            {
+                                window.set_session_annotation_notes(saved.notes.into());
+                                window.set_session_annotation_tags(saved.tags.into());
+                            }
+                        });
+                    }
+                    message(&weak, "Session notes and tags saved.".into());
+                    refresh(&store, &weak, &selected, &events).await;
+                }
+                Ok(false) => message(&weak, "Session was removed or annotations changed.".into()),
+                Err(error) => {
+                    error!(%error, "save session annotations");
+                    message(&weak, format!("Could not save session notes: {error}"));
+                }
+            }
         });
     });
 

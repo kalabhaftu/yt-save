@@ -42,12 +42,11 @@ mod sessions;
 mod temp_inspector;
 mod transcript;
 mod tray;
-#[cfg(test)]
-use library::scan_library_entries;
 use library::{
-    LibraryCacheEntry, LibraryCacheSignature, library_cache_signature_for,
-    library_row_views_from_cache, request_library_scan,
+    LibraryCacheEntry, LibraryCacheSignature, library_cache_signature_for, request_library_scan,
 };
+#[cfg(test)]
+use library::{library_row_views_from_cache, scan_library_entries};
 use organization::{ensure_organized_directory_exists, organized_download_directory};
 use tray::{ShutdownState, cancel_staged_update_helper};
 
@@ -94,6 +93,7 @@ enum UiEvent {
     FilterLibrary(String),
     LibraryFilter(String),
     LibrarySort(String),
+    LibraryOrganization(LibraryOrganizationAction),
     LibraryView(bool),
     RefreshLibrary,
     LibraryScanComplete {
@@ -135,6 +135,16 @@ enum UiEvent {
         select_range: Option<(i64, i64)>,
         result: std::result::Result<Box<MediaMetadata>, String>,
     },
+}
+
+enum LibraryOrganizationAction {
+    Filter(String),
+    Open(String),
+    Favorite(String, bool),
+    Create(String),
+    Delete(String),
+    Member(String, String, bool),
+    Refresh,
 }
 
 #[derive(Clone)]
@@ -1206,12 +1216,9 @@ async fn run_cookie_lease_sweeper(cookie_store: CookieStore) {
 
 pub fn run() -> Result<()> {
     #[cfg(windows)]
-    let _instance_guard = match crate::single_instance::SingleInstanceGuard::acquire()? {
+    let instance_guard = match crate::single_instance::SingleInstanceGuard::acquire()? {
         Some(guard) => guard,
-        None => {
-            crate::single_instance::show_already_running_message();
-            return Ok(());
-        }
+        None => return Ok(()),
     };
 
     let paths = AppPaths::discover()?;
@@ -1224,6 +1231,24 @@ pub fn run() -> Result<()> {
         .with_context(|| format!("create download directory {}", paths.downloads.display()))?;
     let (store, mut startup_restore_notice) =
         Store::open_with_pending_restore(paths.database.clone(), paths.data_local.join("restore"))?;
+    if let Some(project_dirs) =
+        ProjectDirs::from("com", env!("YT_SAVE_PUBLISHER"), env!("YT_SAVE_PRODUCT_NAME"))
+    {
+        match crate::update_receipt::take_notices(
+            &project_dirs.cache_dir().join("app-updates"),
+            env!("CARGO_PKG_VERSION"),
+        ) {
+            Ok(notices) if !notices.is_empty() => {
+                let notice = notices.join(" ");
+                startup_restore_notice = Some(match startup_restore_notice.take() {
+                    Some(existing) => format!("{existing} {notice}"),
+                    None => notice,
+                });
+            }
+            Ok(_) => {}
+            Err(error) => warn!(%error, "read update receipt"),
+        }
+    }
     if let Some(notice) = startup_restore_notice.as_deref() {
         info!(notice = %notice, "database restore startup status");
     }
@@ -1310,10 +1335,24 @@ pub fn run() -> Result<()> {
     let app_update_channel_state = Arc::new(Mutex::new(app_update_channel));
     let tray_preferences = runtime.block_on(store.load_tray_preferences())?;
     let tray_preferences_state = Arc::new(Mutex::new(tray_preferences));
+    let startup_presentation = runtime.block_on(store.load_startup_presentation())?;
+    let startup_enabled = crate::startup::enabled().unwrap_or_else(|error| {
+        warn!(%error, "read Windows startup registration");
+        startup_restore_notice = Some(match startup_restore_notice.take() {
+            Some(notice) => format!("{notice} Windows startup: {error}"),
+            None => format!("Windows startup: {error}"),
+        });
+        false
+    });
     let engine = DownloadEngine::new(dependencies.clone(), download_directory.clone())
         .with_cookie_store(cookie_store.clone());
     let handle = runtime.handle().clone();
     let window = MainWindow::new().context("create main window")?;
+    let (high_contrast, reduced_motion) =
+        runtime.block_on(store.load_accessibility_preferences())?;
+    let theme = window.global::<crate::AccessibilityTheme>();
+    theme.set_high_contrast(high_contrast);
+    theme.set_reduced_motion(reduced_motion);
     let palette_shortcut =
         runtime.block_on(store.load_palette_shortcut()).unwrap_or_else(|error| {
             error!(%error, "load palette shortcut; using default");
@@ -1427,6 +1466,11 @@ pub fn run() -> Result<()> {
     );
     window.set_max_concurrent_downloads(max_concurrent_downloads.to_string().into());
     window.set_queue_window_enabled(queue_window.enabled());
+    window.set_queue_window_pause_active(queue_window.pause_active());
+    let workflow_policy = runtime.block_on(store.load_workflow_policy())?;
+    window.set_workflow_probe_media(workflow_policy.probe_media);
+    window.set_workflow_local_sha256(workflow_policy.local_sha256);
+    window.set_workflow_notify(workflow_policy.notify);
     window.set_network_avoid_metered(network_policy.avoid_metered());
     window.set_network_preferred_profiles(network_policy.preferred_profiles().into());
     window.set_queue_window_start(queue_window.start().into());
@@ -1442,6 +1486,7 @@ pub fn run() -> Result<()> {
     window.set_queue_window_end(queue_window.end().into());
     window.set_after_queue_notification(after_queue_actions.show_notification);
     window.set_after_queue_open_destination(after_queue_actions.open_destination);
+    window.set_after_queue_exit(after_queue_actions.exit_application);
     window.set_after_queue_sound(after_queue_actions.sound.label().into());
     window.set_scheduled_limits_enabled(scheduled_limits.enabled());
     window.set_scheduled_limits_start(scheduled_limits.start().into());
@@ -1471,6 +1516,9 @@ pub fn run() -> Result<()> {
     window.set_clipboard_quiet_start(clipboard_quiet_hours.start().into());
     window.set_clipboard_quiet_end(clipboard_quiet_hours.end().into());
     window.set_app_update_channel(app_update_channel.label().into());
+    window.set_windows_startup_enabled(startup_enabled);
+    window.set_startup_presentation(startup_presentation.label().into());
+    window.set_windows_startup_supported(cfg!(windows));
     window.set_close_to_tray_enabled(tray_preferences.close_to_tray);
     window.set_minimize_to_tray_enabled(tray_preferences.minimize_to_tray);
     let saved_downloads = runtime.block_on(store.list_downloads())?;
@@ -1495,6 +1543,21 @@ pub fn run() -> Result<()> {
     let event_initial_records = saved_downloads;
 
     let (events_tx, mut events_rx) = mpsc::unbounded_channel::<UiEvent>();
+    let accessibility_store = store.clone();
+    let accessibility_events = events_tx.clone();
+    let accessibility_handle = handle.clone();
+    window.on_accessibility_save_requested(move |contrast, motion| {
+        let store = accessibility_store.clone();
+        let events = accessibility_events.clone();
+        accessibility_handle.spawn(async move {
+            if let Err(error) = store.set_accessibility_preferences(contrast, motion, now()).await {
+                error!(%error, "save accessibility preferences");
+                let _ = events.send(UiEvent::Status(format!(
+                    "Could not save accessibility preferences: {error}"
+                )));
+            }
+        });
+    });
     sessions::install(
         &window,
         store.clone(),
@@ -1623,6 +1686,11 @@ pub fn run() -> Result<()> {
         let mut history_search = String::new();
         let mut library_search = String::new();
         let mut library_filter = "All files".to_owned();
+        let mut library_collection_filter = "All collections".to_owned();
+        let mut library_favorites = HashSet::<String>::new();
+        let mut library_collections = Vec::<crate::persistence::LibraryCollection>::new();
+        let mut library_members: Option<HashSet<String>> = None;
+        let mut library_organize_id: Option<String> = None;
         let mut library_sort = "Newest first".to_owned();
         let mut cached_downloads = event_initial_records;
         let mut library_visible = false;
@@ -1699,11 +1767,12 @@ pub fn run() -> Result<()> {
                 }
                 UiEvent::FilterLibrary(query) => {
                     library_search = query;
-                    let rows = library_row_views_from_cache(
+                    let rows = library::organized_library_rows(
                         &library_cache,
                         &library_search,
                         &library_filter,
                         &library_sort,
+                        &library_favorites, library_members.as_ref(),
                     );
                     let weak = weak_window.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1712,13 +1781,76 @@ pub fn run() -> Result<()> {
                         }
                     });
                 }
+                UiEvent::LibraryOrganization(action) => {
+                    use LibraryOrganizationAction as Action;
+                    let result: Result<()> = async {
+                        match action {
+                            Action::Filter(name) => { library_collection_filter = name; }
+                            Action::Open(id) => { library_organize_id = Some(id); }
+                            Action::Favorite(id, favorite) => event_store.set_library_favorite(id, favorite).await?,
+                            Action::Create(name) => {
+                                event_store.create_library_collection(name).await?;
+                                let weak = weak_window.clone();
+                                let _ = slint::invoke_from_event_loop(move || {
+                                    if let Some(window) = weak.upgrade() { window.set_library_collection_name(SharedString::default()); }
+                                });
+                            }
+                            Action::Delete(name) => {
+                                let collection = library_collections.iter().find(|c| c.name == name)
+                                    .context("Collection no longer exists")?;
+                                event_store.delete_library_collection(collection.id.clone()).await?;
+                                library_collection_filter = "All collections".to_owned();
+                            }
+                            Action::Member(download, collection, member) => {
+                                event_store.set_library_collection_member(collection, download, member).await?;
+                            }
+                            Action::Refresh => {}
+                        }
+                        library_favorites = event_store.library_favorite_ids().await?;
+                        library_collections = event_store.library_collections().await?;
+                        if let Some(collection) = library_collections.iter().find(|c| c.name == library_collection_filter) {
+                            library_members = Some(event_store.library_collection_members(collection.id.clone()).await?);
+                        } else {
+                            library_collection_filter = "All collections".to_owned();
+                            library_members = None;
+                        }
+                        let memberships = if let Some(id) = library_organize_id.as_ref() {
+                            event_store.library_memberships_for(id.clone()).await?
+                        } else { HashSet::new() };
+                        let names = std::iter::once(SharedString::from("All collections"))
+                            .chain(library_collections.iter().map(|c| SharedString::from(c.name.as_str())))
+                            .collect::<Vec<_>>();
+                        let collections = library_collections.iter().map(|c| crate::LibraryCollectionRow {
+                            id: c.id.as_str().into(), name: format!("{} ({})", c.name, c.member_count).into(),
+                            member: memberships.contains(&c.id),
+                        }).collect::<Vec<_>>();
+                        let rows = library::organized_library_rows(&library_cache, &library_search,
+                            &library_filter, &library_sort, &library_favorites, library_members.as_ref());
+                        let selected = library_collection_filter.clone();
+                        let weak = weak_window.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            if let Some(window) = weak.upgrade() {
+                                window.set_library_collection_names(ModelRc::new(VecModel::from(names)));
+                                window.set_library_collection_filter(selected.into());
+                                window.set_library_collection_rows(ModelRc::new(VecModel::from(collections)));
+                                window.set_library_entries(ModelRc::new(VecModel::from(rows)));
+                            }
+                        });
+                        Ok(())
+                    }.await;
+                    if let Err(error) = result {
+                        error!(%error, "update library organization");
+                        let _ = library_events.send(UiEvent::Status(format!("Could not update library organization: {error}")));
+                    }
+                }
                 UiEvent::LibraryFilter(filter) => {
                     library_filter = filter;
-                    let rows = library_row_views_from_cache(
+                    let rows = library::organized_library_rows(
                         &library_cache,
                         &library_search,
                         &library_filter,
                         &library_sort,
+                        &library_favorites, library_members.as_ref(),
                     );
                     let weak = weak_window.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1729,11 +1861,12 @@ pub fn run() -> Result<()> {
                 }
                 UiEvent::LibrarySort(sort) => {
                     library_sort = sort;
-                    let rows = library_row_views_from_cache(
+                    let rows = library::organized_library_rows(
                         &library_cache,
                         &library_search,
                         &library_filter,
                         &library_sort,
+                        &library_favorites, library_members.as_ref(),
                     );
                     let weak = weak_window.clone();
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1745,6 +1878,7 @@ pub fn run() -> Result<()> {
                 UiEvent::LibraryView(visible) => {
                     library_visible = visible;
                     if visible {
+                        let _ = library_events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Refresh));
                         let signature = library_cache_signature_for(&cached_downloads);
                         request_library_scan(
                             library_events.clone(),
@@ -1779,11 +1913,12 @@ pub fn run() -> Result<()> {
                         Ok(entries) => {
                             library_cache_signature = signature;
                             library_cache = entries;
-                            let rows = library_row_views_from_cache(
+                            let rows = library::organized_library_rows(
                                 &library_cache,
                                 &library_search,
                                 &library_filter,
                                 &library_sort,
+                                &library_favorites, library_members.as_ref(),
                             );
                             let weak = weak_window.clone();
                             let _ = slint::invoke_from_event_loop(move || {
@@ -2651,9 +2786,14 @@ pub fn run() -> Result<()> {
         queue_wake.clone(),
         active_jobs.clone(),
         update_dispatch_gate.clone(),
-        ShutdownState {
-            started: dispatcher_shutdown_started,
-            committed: dispatcher_shutdown_committed,
+        DispatcherLifecycle {
+            handle: handle.clone(),
+            window: window.as_weak(),
+            subscription_check_active: playlist_subscription_check_active.clone(),
+            shutdown: ShutdownState {
+                started: dispatcher_shutdown_started,
+                committed: dispatcher_shutdown_committed,
+            },
         },
     ));
 
@@ -3318,6 +3458,53 @@ pub fn run() -> Result<()> {
     });
 
     let library_filter_events = events_tx.clone();
+    let organization_events = events_tx.clone();
+    window.on_library_collection_filter_requested({
+        let events = organization_events.clone();
+        move |name| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Filter(
+                name.to_string(),
+            )));
+        }
+    });
+    window.on_library_favorite_requested({
+        let events = organization_events.clone();
+        move |id, favorite| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Favorite(
+                id.to_string(),
+                favorite,
+            )));
+        }
+    });
+    window.on_library_collection_create_requested({
+        let events = organization_events.clone();
+        move |name| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Create(
+                name.to_string(),
+            )));
+        }
+    });
+    window.on_library_collection_delete_requested({
+        let events = organization_events.clone();
+        move |name| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Delete(
+                name.to_string(),
+            )));
+        }
+    });
+    window.on_library_collection_open_requested({
+        let events = organization_events.clone();
+        move |id| {
+            let _ = events.send(UiEvent::LibraryOrganization(LibraryOrganizationAction::Open(
+                id.to_string(),
+            )));
+        }
+    });
+    window.on_library_collection_member_requested(move |download, collection, member| {
+        let _ = organization_events.send(UiEvent::LibraryOrganization(
+            LibraryOrganizationAction::Member(download.to_string(), collection.to_string(), member),
+        ));
+    });
     window.on_library_filter_requested(move |filter| {
         let _ = library_filter_events.send(UiEvent::LibraryFilter(filter.to_string()));
     });
@@ -6111,29 +6298,37 @@ pub fn run() -> Result<()> {
     let after_queue_store = store.clone();
     let after_queue_events = events_tx.clone();
     let after_queue_handle = handle.clone();
-    window.on_after_queue_save_requested(move |show_notification, open_destination, sound| {
-        let Some(sound) = after_queue::CompletionSound::from_label(&sound) else {
-            let _ =
-                after_queue_events.send(UiEvent::Status("Invalid completion sound.".to_owned()));
-            return;
-        };
-        let actions = after_queue::AfterQueueActions { show_notification, open_destination, sound };
-        let store = after_queue_store.clone();
-        let events = after_queue_events.clone();
-        after_queue_handle.spawn(async move {
-            match store.set_after_queue_actions(actions, now()).await {
-                Ok(()) => {
-                    let _ = events.send(UiEvent::Status("After-queue actions saved.".to_owned()));
+    window.on_after_queue_save_requested(
+        move |show_notification, open_destination, exit_application, sound| {
+            let Some(sound) = after_queue::CompletionSound::from_label(&sound) else {
+                let _ = after_queue_events
+                    .send(UiEvent::Status("Invalid completion sound.".to_owned()));
+                return;
+            };
+            let actions = after_queue::AfterQueueActions {
+                show_notification,
+                open_destination,
+                exit_application,
+                sound,
+            };
+            let store = after_queue_store.clone();
+            let events = after_queue_events.clone();
+            after_queue_handle.spawn(async move {
+                match store.set_after_queue_actions(actions, now()).await {
+                    Ok(()) => {
+                        let _ =
+                            events.send(UiEvent::Status("After-queue actions saved.".to_owned()));
+                    }
+                    Err(error) => {
+                        error!(%error, "save after-queue actions");
+                        let _ = events.send(UiEvent::Status(format!(
+                            "Could not save after-queue actions: {error}"
+                        )));
+                    }
                 }
-                Err(error) => {
-                    error!(%error, "save after-queue actions");
-                    let _ = events.send(UiEvent::Status(format!(
-                        "Could not save after-queue actions: {error}"
-                    )));
-                }
-            }
-        });
-    });
+            });
+        },
+    );
 
     let bandwidth_store = store.clone();
     let quiet_store = store.clone();
@@ -6252,9 +6447,9 @@ pub fn run() -> Result<()> {
     let queue_window_events = events_tx.clone();
     let queue_window_wake = queue_wake.clone();
     let queue_window_handle = handle.clone();
-    window.on_queue_window_save_requested(move |enabled, start, end| {
+    window.on_queue_window_save_requested(move |enabled, start, end, pause_active| {
         let policy = match crate::queue_window::QueueWindow::from_inputs(enabled, &start, &end) {
-            Ok(policy) => policy,
+            Ok(policy) => policy.with_pause_active(pause_active),
             Err(message) => {
                 let _ = queue_window_events.send(UiEvent::Status(message));
                 return;
@@ -6278,6 +6473,27 @@ pub fn run() -> Result<()> {
         });
     });
 
+    let workflow_store = store.clone();
+    let workflow_events = events_tx.clone();
+    let workflow_handle = handle.clone();
+    window.on_workflow_policy_save_requested(move |probe_media, local_sha256, notify| {
+        let store = workflow_store.clone();
+        let events = workflow_events.clone();
+        workflow_handle.spawn(async move {
+            let policy =
+                crate::workflow_policy::WorkflowPolicy { probe_media, local_sha256, notify };
+            match store.set_workflow_policy(policy, now()).await {
+                Ok(()) => {
+                    let _ = events.send(UiEvent::Status("Download workflow saved.".to_owned()));
+                }
+                Err(error) => {
+                    error!(%error, "save workflow policy");
+                    let _ =
+                        events.send(UiEvent::Status(format!("Could not save workflow: {error}")));
+                }
+            }
+        });
+    });
     let storage_store = store.clone();
     let storage_events = events_tx.clone();
     let storage_handle = handle.clone();
@@ -8628,6 +8844,56 @@ pub fn run() -> Result<()> {
         },
     );
 
+    let startup_store = store.clone();
+    let startup_handle = handle.clone();
+    let startup_events = events_tx.clone();
+    let startup_window = window.as_weak();
+    let startup_write_lock = Arc::new(AsyncMutex::new(()));
+    window.on_startup_save_requested(move |enabled, label| {
+        let Some(mode) = crate::startup::StartupPresentation::from_label(&label) else {
+            let _ =
+                startup_events.send(UiEvent::Status("Invalid startup presentation.".to_owned()));
+            return;
+        };
+        if let Some(window) = startup_window.upgrade() {
+            window.set_windows_startup_supported(false);
+        }
+        let store = startup_store.clone();
+        let events = startup_events.clone();
+        let window = startup_window.clone();
+        let write_lock = startup_write_lock.clone();
+        startup_handle.spawn(async move {
+            let _guard = write_lock.lock().await;
+            let result = async {
+                tokio::task::spawn_blocking(move || crate::startup::set_enabled(enabled))
+                    .await
+                    .context("join Windows startup registration")??;
+                store.set_startup_presentation(mode, now()).await
+            }
+            .await;
+            let actual_enabled = tokio::task::spawn_blocking(crate::startup::enabled)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let message = match result {
+                Ok(()) => "Windows startup settings saved.".to_owned(),
+                Err(error) => {
+                    error!(%error, "save Windows startup settings");
+                    format!("Could not save all Windows startup settings: {error}")
+                }
+            };
+            let _ = events.send(UiEvent::Status(message));
+            let _ = slint::invoke_from_event_loop(move || {
+                if let Some(window) = window.upgrade() {
+                    window.set_windows_startup_supported(cfg!(windows));
+                    if let Some(enabled) = actual_enabled {
+                        window.set_windows_startup_enabled(enabled);
+                    }
+                }
+            });
+        });
+    });
+
     tray::configure_tray(
         &window,
         &tray,
@@ -8646,7 +8912,48 @@ pub fn run() -> Result<()> {
     );
 
     info!(product = env!("YT_SAVE_PRODUCT_NAME"), "application started");
-    window.run().context("run Slint event loop")?;
+    use crate::startup::StartupPresentation;
+    let presentation = if crate::startup::is_startup_launch() {
+        startup_presentation
+    } else {
+        StartupPresentation::Normal
+    };
+    if presentation != StartupPresentation::Normal {
+        window.window().set_minimized(true);
+    }
+    window.show().context("show main window")?;
+    if presentation == StartupPresentation::Tray && crate::startup::shell_available() {
+        let weak = window.as_weak();
+        let _ = slint::invoke_from_event_loop(move || {
+            if let Some(window) = weak.upgrade()
+                && let Err(error) = window.hide()
+            {
+                warn!(%error, "hide startup window to tray");
+            }
+        });
+    }
+    // Start listening after the startup hide is queued, so an early activation
+    // always restores the window after that hide.
+    #[cfg(windows)]
+    let activation_listener = {
+        let weak = window.as_weak();
+        instance_guard.listen(move || {
+            let weak = weak.clone();
+            if let Err(error) = slint::invoke_from_event_loop(move || {
+                if let Some(window) = weak.upgrade() {
+                    window.window().set_minimized(false);
+                    if let Err(error) = window.show() {
+                        warn!(%error, "restore window for instance activation");
+                    }
+                }
+            }) {
+                warn!(%error, "schedule instance activation");
+            }
+        })?
+    };
+    slint::run_event_loop().context("run Slint event loop")?;
+    #[cfg(windows)]
+    drop(activation_listener);
     let _ = clipboard_popup::stop_clipboard_monitor(
         &clipboard_monitor_slot,
         &clipboard_monitor_generation,
@@ -8795,11 +9102,11 @@ async fn request_pause_for_active_record(
     match record.status.as_str() {
         "Pausing" => {
             control.send_replace(JobSignal::Pause);
-            return Ok(true);
+            return Ok(false);
         }
         "Canceling" => {
             control.send_replace(JobSignal::Cancel);
-            return Ok(true);
+            return Ok(false);
         }
         _ => {}
     }
@@ -8810,11 +9117,11 @@ async fn request_pause_for_active_record(
     }
     if store.is_pausing(&record.id).await? {
         control.send_replace(JobSignal::Pause);
-        return Ok(true);
+        return Ok(false);
     }
     if store.is_canceling(&record.id).await? {
         control.send_replace(JobSignal::Cancel);
-        return Ok(true);
+        return Ok(false);
     }
     Ok(false)
 }
@@ -8893,6 +9200,13 @@ async fn recover_pending(store: &Store) -> Result<Vec<DownloadRecord>> {
     Ok(pending)
 }
 
+struct DispatcherLifecycle {
+    handle: tokio::runtime::Handle,
+    window: slint::Weak<MainWindow>,
+    subscription_check_active: Arc<AtomicBool>,
+    shutdown: ShutdownState,
+}
+
 async fn run_queue_dispatcher(
     store: Store,
     engine: DownloadEngine,
@@ -8900,13 +9214,16 @@ async fn run_queue_dispatcher(
     queue_wake: Arc<Notify>,
     active_jobs: ActiveJobs,
     update_dispatch_gate: Arc<AsyncMutex<()>>,
-    shutdown: ShutdownState,
+    lifecycle: DispatcherLifecycle,
 ) {
+    let DispatcherLifecycle { handle, window, subscription_check_active, shutdown } = lifecycle;
     let ShutdownState { started: shutdown_started, committed: shutdown_committed } = shutdown;
     let mut workers = JoinSet::new();
     let mut batch_success_destination: Option<PathBuf> = None;
     let mut batch_unsuccessful = false;
     let mut policy_paused = HashSet::<String>::new();
+    let mut storage_monitor = crate::active_storage::StorageMonitor::default();
+    let mut storage_cursor = 0usize;
     let active_host_counts: ActiveHostCounts = Arc::new(Mutex::new(HashMap::new()));
     loop {
         if shutdown_started.load(Ordering::Acquire) {
@@ -8955,6 +9272,38 @@ async fn run_queue_dispatcher(
                 None
             }
         };
+        let window_blocked =
+            queue_window.is_some_and(|window| window.pause_active() && !window.allows_now());
+        if window_blocked && !workers.is_empty() {
+            match store.list_downloads().await {
+                Ok(records) => {
+                    for record in records.iter().filter(|record| {
+                        matches!(
+                            record.status.as_str(),
+                            "Analyzing" | "Downloading" | "Post-processing"
+                        )
+                    }) {
+                        match request_pause_for_active_record(&store, &active_jobs, record).await {
+                            Ok(true) => {
+                                policy_paused.insert(record.id.clone());
+                                let _ = events.send(UiEvent::Status(
+                                    "Pausing outside the daily window. Partial files are kept."
+                                        .to_owned(),
+                                ));
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                error!(%error, job_id = %record.id, "pause outside daily window")
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "check daily window downloads");
+                    retry_after_error = true;
+                }
+            }
+        }
         let disk_policy = match store.load_disk_policy().await {
             Ok(policy) => Some(policy),
             Err(error) => {
@@ -9066,81 +9415,136 @@ async fn run_queue_dispatcher(
                 }
             }
         }
-        if let Some(policy) = disk_policy
-            && policy.min_free_gib() > 0
-            && !workers.is_empty()
+        // Probe a bounded number of destinations per pass. Rotate the starting
+        // record so a stalled share cannot starve other destinations.
+        if let (Some(disk), Some(profiles)) = (disk_policy, storage_profiles.as_ref())
+            && (!workers.is_empty()
+                || storage_monitor.has_owned_pauses()
+                || !policy_paused.is_empty())
         {
             match store.list_downloads().await {
                 Ok(records) => {
-                    for record in records.iter().filter(|record| {
-                        matches!(
+                    let other_policies_allow = !network_blocked
+                        && !battery_blocked
+                        && !window_blocked
+                        && network_policy.is_some()
+                        && battery_policy.is_some()
+                        && queue_window.is_some();
+                    let ids: HashSet<_> = records.iter().map(|record| record.id.as_str()).collect();
+                    policy_paused.retain(|id| ids.contains(id.as_str()));
+                    storage_monitor.retain_existing(&ids);
+                    let mut observations = HashMap::new();
+                    let count = records.len();
+                    let start = if count == 0 { 0 } else { storage_cursor % count };
+                    let mut visited = 0;
+                    for offset in 0..count {
+                        let record = &records[(start + offset) % count];
+                        let active = matches!(
                             record.status.as_str(),
                             "Analyzing" | "Downloading" | "Post-processing"
-                        )
-                    }) {
-                        let destination = PathBuf::from(&record.download_directory);
-                        let message = match policy.check_async(destination).await {
-                            Ok(()) => continue,
-                            Err(message) => message,
-                        };
-                        match request_pause_for_active_record(&store, &active_jobs, record).await {
-                            Ok(true) => {
-                                policy_paused.insert(record.id.clone());
-                                let _ = events.send(UiEvent::Status(format!(
-                                    "{message} Pausing the download. Partial files are kept."
-                                )));
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                error!(%error, job_id = %record.id, "pause for low disk space")
-                            }
+                        );
+                        if active
+                            && (storage_monitor.owns_pause(&record.id)
+                                || policy_paused.contains(&record.id))
+                        {
+                            // An externally resumed job no longer belongs to the policy.
+                            storage_monitor.forget(&record.id);
+                            policy_paused.remove(&record.id);
                         }
-                    }
-                }
-                Err(error) => {
-                    error!(%error, "check active downloads for disk policy");
-                    retry_after_error = true;
-                }
-            }
-        }
-        if !network_blocked
-            && !battery_blocked
-            && network_policy.is_some()
-            && let Some(disk_policy) = disk_policy
-            && !policy_paused.is_empty()
-        {
-            match store.list_downloads().await {
-                Ok(records) => {
-                    for id in policy_paused.clone() {
-                        let Some(record) = records.iter().find(|record| record.id == id) else {
-                            policy_paused.remove(&id);
+                        let owned = storage_monitor.owns_pause(&record.id);
+                        let policy_owned = policy_paused.contains(&record.id);
+                        if !active && !owned && !policy_owned {
+                            storage_monitor.forget(&record.id);
                             continue;
-                        };
+                        }
+                        if !active && record.status != "Paused" && record.status != "Pausing" {
+                            storage_monitor.forget(&record.id);
+                            policy_paused.remove(&record.id);
+                            continue;
+                        }
                         if record.status == "Pausing" {
                             continue;
                         }
-                        if record.status != "Paused" {
-                            policy_paused.remove(&id);
+                        if !active && !other_policies_allow {
                             continue;
                         }
                         let destination = PathBuf::from(&record.download_directory);
-                        if disk_policy.check_async(destination).await.is_err() {
-                            continue;
+                        if !observations.contains_key(&destination) && observations.len() >= 4 {
+                            break;
                         }
-                        match store.resume_download(&id, now()).await {
-                            Ok(Some(_)) => {
-                                policy_paused.remove(&id);
-                                let _ = events.send(UiEvent::Refresh);
+                        if !observations.contains_key(&destination) {
+                            let observation = match crate::active_storage::required_bytes(
+                                &destination,
+                                profiles,
+                                disk,
+                            ) {
+                                Ok(required) => {
+                                    crate::active_storage::probe(destination.clone(), required)
+                                        .await
+                                }
+                                Err(message) => {
+                                    crate::active_storage::Observation::Unknown(message)
+                                }
+                            };
+                            observations.insert(destination.clone(), observation);
+                        }
+                        let observation = &observations[&destination];
+                        let decision = storage_monitor.observe(
+                            &record.id,
+                            active,
+                            other_policies_allow,
+                            observation,
+                        );
+                        if active && !owned {
+                            if let crate::active_storage::Decision::Pause(message) = decision {
+                                // Only claim ownership when this request actually changed the
+                                // database state. A concurrent user pause remains user-owned.
+                                let control = active_jobs
+                                    .lock()
+                                    .ok()
+                                    .and_then(|jobs| jobs.get(&record.id).cloned());
+                                if let Some(control) = control {
+                                    match store.request_active_pause(&record.id, now()).await {
+                                        Ok(true) => {
+                                            storage_monitor.mark_paused(&record.id);
+                                            control.send_replace(JobSignal::Pause);
+                                            let _ = events.send(UiEvent::Status(format!(
+                                                "{message} Pausing the download. Partial files are kept."
+                                            )));
+                                        }
+                                        Ok(false) => {}
+                                        Err(error) => {
+                                            error!(%error, job_id = %record.id, "pause for storage policy")
+                                        }
+                                    }
+                                }
                             }
-                            Ok(None) => {}
-                            Err(error) => {
-                                error!(%error, job_id = %id, "resume policy-paused download")
+                        } else if record.status == "Paused"
+                            && other_policies_allow
+                            && matches!(observation, crate::active_storage::Observation::Available)
+                            && (matches!(decision, crate::active_storage::Decision::Resume)
+                                || policy_owned)
+                        {
+                            match store.resume_download(&record.id, now()).await {
+                                Ok(Some(_)) => {
+                                    storage_monitor.forget(&record.id);
+                                    policy_paused.remove(&record.id);
+                                    let _ = events.send(UiEvent::Refresh);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    error!(%error, job_id = %record.id, "resume policy-paused download")
+                                }
                             }
                         }
+                        visited = offset + 1;
+                    }
+                    if count > 0 {
+                        storage_cursor = (start + visited.max(1)) % count;
                     }
                 }
                 Err(error) => {
-                    error!(%error, "check policy-paused downloads");
+                    error!(%error, "check active storage and policy-paused downloads");
                     retry_after_error = true;
                 }
             }
@@ -9382,6 +9786,14 @@ async fn run_queue_dispatcher(
                                         actions.show_notification = false;
                                         actions.sound = after_queue::CompletionSound::None;
                                     }
+                                    if !store
+                                        .load_workflow_policy()
+                                        .await
+                                        .map(|policy| policy.notify)
+                                        .unwrap_or(true)
+                                    {
+                                        actions.show_notification = false;
+                                    }
                                     if actions.show_notification {
                                         let _ = events.send(UiEvent::Status(
                                             "Download queue completed successfully.".to_owned(),
@@ -9399,6 +9811,61 @@ async fn run_queue_dispatcher(
                                             }
                                         }
                                         Err(error) => error!(%error, "join after-queue actions"),
+                                    }
+
+                                    if actions.exit_application {
+                                        let _guard = update_dispatch_gate.lock().await;
+                                        let records = store.list_downloads().await;
+                                        let active_count =
+                                            active_jobs.lock().map(|jobs| jobs.len());
+                                        if let (Ok(records), Ok(active_count)) =
+                                            (records, active_count)
+                                        {
+                                            let outstanding = records
+                                                .iter()
+                                                .filter(|record| {
+                                                    matches!(
+                                                        record.status.as_str(),
+                                                        "Queued"
+                                                            | "Waiting for retry"
+                                                            | "Waiting for schedule"
+                                                            | "Paused"
+                                                            | "Analyzing"
+                                                            | "Downloading"
+                                                            | "Post-processing"
+                                                            | "Pausing"
+                                                            | "Canceling"
+                                                    )
+                                                })
+                                                .count();
+                                            if after_queue::may_exit(
+                                                actions,
+                                                true,
+                                                outstanding,
+                                                active_count
+                                                    + usize::from(
+                                                        subscription_check_active
+                                                            .load(Ordering::Acquire),
+                                                    ),
+                                                shutdown_started.load(Ordering::Acquire),
+                                            ) {
+                                                tray::begin_orderly_quit(tray::QuitContext {
+                                                    handle: handle.clone(),
+                                                    store: store.clone(),
+                                                    active_jobs: active_jobs.clone(),
+                                                    subscription_check_active:
+                                                        subscription_check_active.clone(),
+                                                    queue_wake: queue_wake.clone(),
+                                                    events: events.clone(),
+                                                    window: window.clone(),
+                                                    dispatch_gate: update_dispatch_gate.clone(),
+                                                    shutdown: ShutdownState {
+                                                        started: shutdown_started.clone(),
+                                                        committed: shutdown_committed.clone(),
+                                                    },
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                                 Ok(_) => {}
@@ -9459,13 +9926,15 @@ async fn run_queue_dispatcher(
         let wait_duration = if policy_blocked
             || network_blocked
             || battery_blocked
+            || (queue_window.is_some_and(|window| window.pause_active()) && !workers.is_empty())
             || !policy_paused.is_empty()
+            || storage_monitor.has_owned_pauses()
             || scheduled_window_enabled
             || store.load_quiet_policy().await.map(|policy| policy.enabled()).unwrap_or(false)
             || (network_policy.as_ref().is_some_and(|policy| policy.enabled())
                 && !workers.is_empty())
             || (battery_policy.is_some_and(|policy| policy.enabled()) && !workers.is_empty())
-            || (disk_policy.is_some_and(|policy| policy.min_free_gib() > 0) && !workers.is_empty())
+            || !workers.is_empty()
         {
             Some(
                 wait_duration
@@ -9592,6 +10061,14 @@ async fn run_download_job(
     _registration: ActiveJobRegistration,
 ) -> bool {
     let _ = events.send(UiEvent::Refresh);
+
+    let workflow = match store.load_workflow_policy().await {
+        Ok(policy) => policy,
+        Err(error) => {
+            warn!(%error, "read workflow policy; using standard verification");
+            crate::workflow_policy::WorkflowPolicy::default()
+        }
+    };
 
     let storage_gate = async {
         let profiles = store.load_storage_profiles().await?;
@@ -10001,16 +10478,18 @@ async fn run_download_job(
                 }),
                 ..Default::default()
             };
-            let probe = matches!(
-                final_record.download_mode,
-                DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
-            )
+            let probe = (workflow.probe_media
+                && matches!(
+                    final_record.download_mode,
+                    DownloadMode::Video | DownloadMode::VideoOnly | DownloadMode::AudioOnly
+                ))
             .then_some(engine.ffprobe_path());
             let mut verification = Vec::new();
             if paths.is_empty() {
                 verification.push("Verification failed: no output path was reported.".to_owned());
             }
             for path in paths {
+                let expected = if workflow.probe_media { expected } else { Default::default() };
                 match crate::download_integrity::verify_output(Path::new(path), expected, probe)
                     .await
                 {
@@ -10034,6 +10513,15 @@ async fn run_download_job(
                         });
                     }
                     Err(error) => verification.push(format!("Verification failed: {error}")),
+                }
+                if workflow.local_sha256 {
+                    match crate::workflow_policy::local_fingerprint(Path::new(path)).await {
+                        Ok(hash) => verification.push(format!(
+                            "Local SHA-256 {}",
+                            crate::workflow_policy::fingerprint_hex(&hash)
+                        )),
+                        Err(error) => verification.push(format!("Fingerprint failed: {error}")),
+                    }
                 }
             }
             let summary = verification.join(" | ");
@@ -10060,6 +10548,7 @@ async fn run_download_job(
                 summary.contains("Failed:")
                     || summary.contains("Inconclusive:")
                     || summary.contains("Verification failed:")
+                    || summary.contains("Fingerprint failed:")
             }) {
                 message.push_str(
                     " Verification needs attention. The output was kept; see the item details.",
@@ -10157,7 +10646,12 @@ async fn run_download_job(
     match persisted {
         Ok(true) => {
             let _ = events.send(UiEvent::Refresh);
-            let _ = events.send(UiEvent::Status(status_message));
+            if !downloaded_successfully
+                || workflow.notify
+                || status_message.contains("needs attention")
+            {
+                let _ = events.send(UiEvent::Status(status_message));
+            }
             return downloaded_successfully;
         }
         Ok(false) => {

@@ -29,6 +29,14 @@
       Condition="NOT INNO_INSTALLATION_FOUND AND NOT INNO_USER_INSTALLATION_FOUND"
       Message="Uninstall the Inno Setup installation of Yt Save before installing the MSI package." />
     <MajorUpgrade DowngradeErrorMessage="A newer version of $(var.ProductName) is already installed." />
+    <Property Id="YTSAVE_STARTUP_NAME" Value="$(var.BundleIdentifier)" />
+    <Binary Id="StartupCleanupScript" SourceFile="$(var.ProjectDir)\packaging\wix\startup_cleanup.vbs" />
+    <CustomAction Id="SetStartupExecutable" Property="YTSAVE_STARTUP_EXE" Value="[#YtSaveExe]" />
+    <CustomAction Id="RemoveStartupEntry" BinaryRef="StartupCleanupScript" VBScriptCall="RemoveStartupEntry" Execute="immediate" Return="ignore" Bitness="always64" />
+    <InstallExecuteSequence>
+      <Custom Action="SetStartupExecutable" Before="RemoveStartupEntry" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveStartupEntry" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="ApplicationIcon" SourceFile="$(var.ProjectDir)\assets\yt-save.ico" />
     <Property Id="ARPPRODUCTICON" Value="ApplicationIcon" />

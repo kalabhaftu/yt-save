@@ -98,3 +98,23 @@ Continue against the full master brief. Priorities include local conversion tool
 - Queue estimates can include observed post-processing durations after five successful samples per mode. Unknown sizes, insufficient history and paused or scheduled work suppress the combined estimate. Ranges are approximate and concurrency can change completion time.
 - Searchable Settings groups existing controls and is available from the sidebar and command palette. Search matches contiguous section keywords.
 - Release suite passed with 312 passed and 1 ignored. Release Clippy and formatting passed. GitHub CI and security audit passed for 93bde2e. The latest Settings interaction and live timing estimates still need Windows acceptance.
+
+## Current workflow and recovery slice
+
+- Daily queue windows can optionally pause active jobs outside the window and resume policy-paused jobs when the window reopens during the same app session. Partial files are retained.
+- Workflow settings keep nonempty output checks mandatory and optionally run FFprobe and calculate a local SHA-256 fingerprint. Fingerprints are local evidence and do not authenticate remote media. Completion notification preference also applies to after-queue notifications.
+- The update helper records installer exit results for the next app launch, including MSI restart requirements and unchanged installed versions. Interactive installer and restart acceptance remains pending.
+- High contrast and reduced motion preferences affect app-owned surfaces and queue progress animation. Standard Slint widgets may retain internal animations. Workflow preferences are included in portable configuration exports.
+
+## Library and desktop integration
+
+- Library favorites and named collections reference completed downloads without moving files. Grouping supports source, playlist and file type. Collection names reserve the All collections filter label.
+- Session notes and tags are stored locally and can be searched in the Sessions panel. Deleting a session removes its annotations and retains downloads.
+- Queue and session actions support keyboard focus and accessible labels. Windows screen-reader and interaction acceptance remains pending.
+- After-queue exit is opt-in and rechecks outstanding downloads and playlist checks under the dispatch gate before orderly shutdown. System sleep and shutdown are not enabled.
+- Windows startup registration is opt-in through the current user's Run key. Normal, minimized and tray presentation are available. A missing shell falls back to a minimized window. Conflicting registry entries are left unchanged.
+- Relaunching the app signals the running instance to restore its window, including when tray registration fails. Startup entries belonging to another executable require manual repair.
+- Installer cleanup removes only the matching startup command. The MSI uses a best-effort VBScript custom action, which WiX 5 warns is deprecated. Alternate elevation credentials can target a different user's registry.
+- Active storage monitoring checks destination availability and reserve thresholds with bounded, rotating probes. Two confirmed failures pause work. Only pauses owned by the current app session are automatically resumed after a successful check and when other policies permit. Worker-reported disk-full pauses still require manual retry.
+- WiX 5.0.2 compiled an isolated fixture MSI. No installer was executed for this slice.
+- The combined release suite passed with 326 passed and 1 ignored. Release Clippy and formatting passed. The latest pause-ownership and Library layout changes were included.

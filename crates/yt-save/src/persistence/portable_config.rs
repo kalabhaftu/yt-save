@@ -11,6 +11,8 @@ const MAX_CONFIG_BYTES: usize = 64 * 1024;
 struct PortableConfiguration {
     version: u32,
     downloads: DownloadPresets,
+    #[serde(default)]
+    workflow_policy: crate::workflow_policy::WorkflowPolicy,
     #[serde(default = "crate::model::default_download_intent_rules")]
     download_intent_rules: Vec<crate::model::DownloadIntentRule>,
     organize_media_folders: bool,
@@ -108,6 +110,7 @@ impl Store {
         let config = PortableConfiguration {
             version: FORMAT_VERSION,
             downloads: self.load_download_presets().await?,
+            workflow_policy: self.load_workflow_policy().await?,
             download_intent_rules: self.load_download_intent_rules().await?,
             organize_media_folders: self.load_organize_media_folders().await?,
             group_downloads_by_site: self.load_group_downloads_by_site().await?,
@@ -146,6 +149,7 @@ impl Store {
                 let disk_policy = serde_json::to_string(&config.disk_policy)
                     .context("serialize imported disk policy")?;
                 let mut values = downloads.database_values().into_iter().collect::<Vec<_>>();
+                values.push(("workflow_policy", serde_json::to_string(&config.workflow_policy)?));
                 let rules = crate::model::normalize_download_intent_rules(config.download_intent_rules)
                     .map_err(anyhow::Error::msg)?;
                 values.push(("download_intent_rules", serde_json::to_string(&rules)?));
@@ -209,6 +213,12 @@ mod tests {
         source.set_default_download_directory("C:/Private/source".into(), 1).await.unwrap();
         target.set_default_download_directory("C:/Private/target".into(), 1).await.unwrap();
         source.set_clipboard_monitoring_enabled(true, 1).await.unwrap();
+        let workflow = crate::workflow_policy::WorkflowPolicy {
+            probe_media: false,
+            local_sha256: true,
+            notify: false,
+        };
+        source.set_workflow_policy(workflow, 1).await.unwrap();
         let json = source.export_portable_configuration().await.unwrap();
         assert!(!json.contains("Private"));
         assert!(!json.contains("clipboard"));
@@ -216,6 +226,7 @@ mod tests {
         assert_eq!(target.load_max_concurrent_downloads().await.unwrap(), 5);
         assert!(target.load_group_downloads_by_site().await.unwrap());
         assert_eq!(target.load_disk_policy().await.unwrap().min_free_gib(), 5);
+        assert_eq!(target.load_workflow_policy().await.unwrap(), workflow);
         assert!(!target.load_clipboard_monitoring_enabled().await.unwrap());
         assert_eq!(
             target.get_or_initialize_download_directory("fallback".into()).await.unwrap(),
@@ -241,6 +252,15 @@ mod tests {
         assert!(store.import_portable_configuration(&config.to_string(), 2).await.is_err());
         assert_eq!(store.load_max_concurrent_downloads().await.unwrap(), 3);
         config["max_concurrent_downloads"] = 4.into();
+        config["workflow_policy"]["probe_media"] = "invalid".into();
+        assert!(store.import_portable_configuration(&config.to_string(), 2).await.is_err());
+        assert_eq!(
+            store.load_workflow_policy().await.unwrap(),
+            crate::workflow_policy::WorkflowPolicy::default()
+        );
+        config.as_object_mut().unwrap().remove("workflow_policy");
+        // Older exports without a workflow policy use the standard behavior.
+        assert!(Store::validate_portable_configuration(&config.to_string()).is_ok());
         config["unexpected"] = true.into();
         assert!(store.import_portable_configuration(&config.to_string(), 2).await.is_err());
         assert_eq!(store.load_max_concurrent_downloads().await.unwrap(), 3);

@@ -9,6 +9,7 @@ use anyhow::Context;
 use directories::ProjectDirs;
 use tracing_subscriber::fmt::writer::MakeWriter;
 
+mod active_storage;
 mod app;
 mod app_update;
 mod bandwidth_profile;
@@ -37,9 +38,12 @@ mod scheduled_limits;
 mod single_instance;
 mod smart_preflight;
 mod smart_retry;
+mod startup;
 mod storage_profiles;
+mod update_receipt;
 #[cfg(windows)]
 mod window_activation;
+mod workflow_policy;
 mod yt_dlp_update;
 
 slint::include_modules!();

@@ -1,0 +1,44 @@
+import { AccessibilityTheme } from "accessibility_theme.slint";
+
+// A compact action with keyboard focus and an accessible default action.
+export component KeyboardAction inherits Rectangle {
+    in property <string> label;
+    in property <string> accessible-name: label;
+    in property <bool> is-enabled: true;
+    callback triggered();
+
+    accessible-role: button;
+    accessible-label: accessible-name;
+    accessible-enabled: is-enabled;
+    accessible-action-default => { if root.is-enabled { root.triggered(); } }
+    forward-focus: keyboard-focus;
+    background: AccessibilityTheme.surface(#252a39);
+    border-width: keyboard-focus.has-focus ? 2px : 1px;
+    border-color: keyboard-focus.has-focus ? AccessibilityTheme.outline(#c5bfff) : AccessibilityTheme.outline(#34384d);
+    border-radius: 6px;
+    opacity: is-enabled ? 1 : 0.5;
+
+    Text {
+        text: root.label;
+        color: AccessibilityTheme.foreground(#c4c9d7);
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    TouchArea {
+        enabled: root.is-enabled;
+        clicked => { keyboard-focus.focus(); root.triggered(); }
+    }
+    keyboard-focus := FocusScope {
+        width: 0px;
+        enabled: root.is-enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.triggered();
+                return accept;
+            }
+            return reject;
+        }
+    }
+}

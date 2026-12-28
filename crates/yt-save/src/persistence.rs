@@ -19,6 +19,7 @@ use crate::{
     },
 };
 
+mod accessibility;
 mod after_queue;
 mod backup;
 mod bandwidth_profile;
@@ -31,6 +32,7 @@ mod download_intent;
 mod download_sessions;
 mod downloads;
 mod inbox;
+mod library_organization;
 mod media_archive;
 mod network_policy;
 mod playlist_snapshots;
@@ -40,13 +42,17 @@ mod queue_rules;
 mod queue_window;
 mod quiet_policy;
 mod scheduled_limits;
+mod session_annotations;
 mod settings;
 mod storage_profiles;
 mod subscription_dashboard;
 mod subscriptions;
 mod subtitle_preferences;
+mod workflow_policy;
 
 pub use download_sessions::DownloadSessionSettings;
+pub use library_organization::LibraryCollection;
+pub use session_annotations::SessionAnnotation;
 
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: usize = 1;
 pub const MAX_CONCURRENT_DOWNLOADS: usize = 8;
@@ -307,6 +313,8 @@ impl Store {
                     ON playlist_subscription_entries(subscription_id, state, available);",
             )?;
             download_sessions::initialize(connection)?;
+            session_annotations::initialize(connection)?;
+            library_organization::initialize(connection)?;
             playlist_snapshots::initialize(connection)?;
             let has_archive_chapter_paths = {
                 let mut statement = connection.prepare("PRAGMA table_info(media_archive)")?;

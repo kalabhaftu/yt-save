@@ -1,6 +1,41 @@
 use super::*;
 
 impl Store {
+    pub async fn load_startup_presentation(&self) -> Result<crate::startup::StartupPresentation> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                let value = setting_value(connection, "startup_presentation")?;
+                Ok(value
+                    .as_deref()
+                    .and_then(crate::startup::StartupPresentation::from_label)
+                    .unwrap_or_default())
+            })
+        })
+        .await
+        .context("join startup presentation read")?
+    }
+
+    pub async fn set_startup_presentation(
+        &self,
+        mode: crate::startup::StartupPresentation,
+        updated_at: i64,
+    ) -> Result<()> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            store.with_connection(|connection| {
+                connection.execute(
+                    "INSERT INTO app_settings (key, value, updated_at)
+                     VALUES ('startup_presentation', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    rusqlite::params![mode.label(), updated_at],
+                )?;
+                Ok(())
+            })
+        }).await.context("join startup presentation write")??;
+        Ok(())
+    }
+
     /// Duplicate suppression is opt-in for newly queued downloads.
     pub async fn load_skip_duplicate_media(&self) -> Result<bool> {
         let store = self.clone();

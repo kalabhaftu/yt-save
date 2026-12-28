@@ -54,6 +54,7 @@ mod tests {
         let actions = AfterQueueActions {
             show_notification: true,
             open_destination: true,
+            exit_application: true,
             sound: CompletionSound::SystemInformation,
         };
         store.set_after_queue_actions(actions, 20).await.unwrap();
